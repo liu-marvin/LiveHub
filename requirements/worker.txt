@@ -1,0 +1,6 @@
+-r base.txt
+APScheduler==3.11.3
+# B-side OBS v5 client uses obsws-python (pinned here, installed 2026-11-28).
+obsws-python==1.7.0
+# OBS WS host/port/password are supplied via OBS_WS_HOST / OBS_WS_PORT /
+# OBS_WS_PASSWORD env vars; never stored in policy_config.yaml.

@@ -1,0 +1,19 @@
+"""Offline batch gate: the FIRST of two serial hard checkpoints before TTS."""
+from __future__ import annotations
+
+from shared_core.provider_ports import GateResult, Ports
+from shared_core.unified_spec import Spec
+
+
+class GateHalt(RuntimeError):
+    """Real-mode gate failure: halt production, alert, re-evaluate backend."""
+
+
+def check(spec: Spec, ports: Ports) -> GateResult:
+    """Always executes. A provider failure is NEVER converted into passed=True."""
+    result = ports.gate.bench(spec)
+    if not isinstance(result, GateResult):
+        raise GateHalt("gate returned a non-structured verdict")
+    if result.mode == "real" and not result.passed:
+        raise GateHalt(f"real gate failed: {result.reason}; halt -> switch backend -> restate daily commitment")
+    return result

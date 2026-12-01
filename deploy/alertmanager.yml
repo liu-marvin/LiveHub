@@ -1,0 +1,42 @@
+# liveHub Alertmanager 最小可运行配置 (grouping / inhibition / route)
+# 用法: alertmanager --config.file=deploy/alertmanager.yml
+# 告警源: infra.alerter 通过 ALERTMANAGER_URL 提交到 /api/v2/alerts。
+# 外发目标与健康检查 ping 地址由部署环境提供, 不写死在仓库。
+
+global:
+  resolve_timeout: 5m
+
+route:
+  group_by: ['alertname', 'service']
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 4h
+  receiver: livehub_webhook
+  routes:
+    - matchers:
+        - severity="critical"
+      receiver: livehub_critical
+      continue: false
+    - matchers:
+        - alertname="probe_switch_failure"
+      receiver: livehub_webhook
+      continue: false
+
+inhibit_rules:
+  - source_matchers:
+      - severity="critical"
+    target_matchers:
+      - severity="warning"
+    equal: ['alertname', 'service']
+
+receivers:
+  - name: livehub_webhook
+    webhook_configs:
+      - url: 'http://127.0.0.1:8765/api/alerts'
+        send_resolved: true
+  - name: livehub_critical
+    webhook_configs:
+      - url: 'http://127.0.0.1:8765/api/alerts'
+        send_resolved: true
+    # 断网/上行中断的 dead-man's switch 由 Healthchecks.io 心跳消失判定;
+    # 心跳 URL 经 HEALTHCHECKS_URL 注入 infra.alerter, 不写在本文件。

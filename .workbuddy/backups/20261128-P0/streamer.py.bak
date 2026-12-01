@@ -1,0 +1,202 @@
+"""RTMP streamer (ffmpeg) for the broadcast director.
+
+Incremental capability: in DRY_RUN (default) every call records an intent only,
+exactly like the existing obs_client adapter - no process is spawned. In LIVE
+mode an ffmpeg subprocess loops the selected clip to the configured RTMP
+endpoint (e.g. a Douyin live RTMP URL + stream key).
+
+Runtime mode is a process-local switch set via POST /api/mode; it is NOT written
+to config/policy_config.yaml (which would trip the launcher's exit-2 guard).
+The stream key is supplied at switch time and kept in memory only, never
+persisted to SQLite or the audit stream.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from infra.timebase import wall_ms
+
+FFMPEG = "ffmpeg"
+DRY_RUN = "dry_run"
+LIVE = "live"
+_MODES = (DRY_RUN, LIVE)
+
+
+@dataclass
+class StreamRuntime:
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    mode: str = DRY_RUN
+    process: subprocess.Popen | None = None
+    current_clip: str = ""
+    rtmp_url: str = ""                 # redacted in snapshots
+    started_at_ms: int = 0
+    last_error: str = ""
+    intents: list[dict[str, Any]] = field(default_factory=list)
+
+
+_RUNTIME = StreamRuntime()
+
+
+def reset_runtime() -> None:
+    with _RUNTIME.lock:
+        stop()
+        _RUNTIME.mode = DRY_RUN
+        _RUNTIME.intents.clear()
+        _RUNTIME.last_error = ""
+
+
+def mode() -> str:
+    with _RUNTIME.lock:
+        return _RUNTIME.mode
+
+
+def set_mode(new_mode: str, rtmp_url: str = "") -> dict[str, Any]:
+    if new_mode not in _MODES:
+        raise ValueError(f"unknown mode {new_mode!r}; valid={_MODES}")
+    with _RUNTIME.lock:
+        if new_mode == LIVE and not rtmp_url.strip():
+            # Allow env fallback, but never invent an endpoint.
+            rtmp_url = os.environ.get("DOUYIN_RTMP_URL", "").strip()
+            if not rtmp_url:
+                raise ValueError("LIVE mode requires an RTMP URL (rtmp_url or DOUYIN_RTMP_URL)")
+        if new_mode == DRY_RUN:
+            stop()
+        _RUNTIME.mode = new_mode
+        _RUNTIME.rtmp_url = rtmp_url if new_mode == LIVE else ""
+        return {"mode": _RUNTIME.mode,
+                "rtmp_configured": bool(_RUNTIME.rtmp_url),
+                "rtmp_endpoint_redacted": _redact(_RUNTIME.rtmp_url)}
+
+
+def _redact(url: str) -> str:
+    if not url:
+        return ""
+    # Keep scheme+host, mask the stream key path.
+    if "://" in url:
+        head, _, tail = url.partition("://")
+        host = tail.split("/", 1)[0]
+        return f"{head}://{host}/<redacted>"
+    return "<redacted>"
+
+
+def _clip_path(bundles_dir: Path, active: dict | None, clip_id: str) -> Path | None:
+    if not active:
+        return None
+    version = active.get("bundle_version")
+    if not version:
+        return None
+    root = bundles_dir / str(version)
+    manifest = root / "manifest.json"
+    if not manifest.exists():
+        return None
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    for c in data.get("clips", []):
+        if str(c.get("clip_id")) == clip_id:
+            media = c.get("media") or {}
+            rel = ""
+            if isinstance(media, dict):
+                rel = media.get("path") or ""
+            if not rel:
+                rel = c.get("path") or ""
+            if isinstance(rel, dict):
+                rel = rel.get("path") or ""
+            if not rel:
+                continue
+            p = root / str(rel)
+            if p.exists():
+                return p
+    return None
+
+
+def play(clip_id: str, bundles_dir: Path, active: dict | None,
+         request_id: str) -> dict[str, Any]:
+    """Start/Restart loop playback of one clip.
+    DRY_RUN: record intent. LIVE: spawn ffmpeg -stream_loop -1 -> RTMP.
+    """
+    with _RUNTIME.lock:
+        intent = {"request_id": request_id, "clip_id": clip_id,
+                  "mode": _RUNTIME.mode, "at_ms": wall_ms()}
+        if _RUNTIME.mode == DRY_RUN:
+            _RUNTIME.intents.append(intent)
+            _RUNTIME.current_clip = clip_id
+            return {"accepted": True, "dry_run": True, "played": 0,
+                    "clip_id": clip_id, "intent_only": True,
+                    "detail": "intent recorded locally; no ffmpeg process, no outbound stream"}
+
+        # LIVE: locate the real media file before spawning ffmpeg.
+        path = _clip_path(bundles_dir, active, clip_id)
+        intent["media_found"] = path is not None
+        if path is None:
+            _RUNTIME.last_error = f"clip media not found for {clip_id}"
+            return {"accepted": False, "dry_run": False, "error": _RUNTIME.last_error}
+        if not _RUNTIME.rtmp_url:
+            _RUNTIME.last_error = "RTMP URL not configured"
+            return {"accepted": False, "dry_run": False, "error": _RUNTIME.last_error}
+        stop()
+        cmd = [FFMPEG, "-hide_banner", "-loglevel", "error",
+               "-re", "-stream_loop", "-1", "-i", str(path),
+               "-c", "copy", "-f", "flv", _RUNTIME.rtmp_url]
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE)
+        except OSError as exc:
+            _RUNTIME.last_error = f"ffmpeg spawn failed: {exc}"
+            return {"accepted": False, "dry_run": False, "error": _RUNTIME.last_error}
+        _RUNTIME.process = proc
+        _RUNTIME.current_clip = clip_id
+        _RUNTIME.started_at_ms = wall_ms()
+        _RUNTIME.last_error = ""
+        _RUNTIME.intents.append(intent)
+        return {"accepted": True, "dry_run": False, "played": 1,
+                "clip_id": clip_id, "pid": proc.pid,
+                "rtmp_endpoint_redacted": _redact(_RUNTIME.rtmp_url)}
+
+
+def stop() -> dict[str, Any]:
+    with _RUNTIME.lock:
+        proc = _RUNTIME.process
+        if proc is None:
+            return {"stopped": False, "dry_run": _RUNTIME.mode == DRY_RUN}
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        except OSError:
+            pass
+        _RUNTIME.process = None
+        return {"stopped": True, "dry_run": False}
+
+
+def snapshot() -> dict[str, Any]:
+    with _RUNTIME.lock:
+        proc = _RUNTIME.process
+        running = bool(proc and proc.poll() is None)
+        err = ""
+        if proc and proc.poll() is not None:
+            try:
+                err = (proc.stderr.read() or b"").decode("utf-8", "replace")[-400:]
+            except Exception:
+                err = ""
+        return {
+            "mode": _RUNTIME.mode,
+            "streaming": running,
+            "dry_run": _RUNTIME.mode == DRY_RUN,
+            "current_clip": _RUNTIME.current_clip,
+            "rtmp_configured": bool(_RUNTIME.rtmp_url),
+            "rtmp_endpoint_redacted": _redact(_RUNTIME.rtmp_url),
+            "started_at_ms": _RUNTIME.started_at_ms,
+            "intent_count": len(_RUNTIME.intents),
+            "last_error": err or _RUNTIME.last_error,
+        }

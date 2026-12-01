@@ -1,0 +1,15 @@
+{
+  "_comment": "Overlay sample. The read-only region is owned by ComplianceGate in System B; this round it is documentation only.",
+  "version": "example-1",
+  "read_only_region": {
+    "ai_label_visible": true,
+    "compliance_check_mandatory": true,
+    "no_test_skip": true,
+    "label_after_transcode_only": true
+  },
+  "tunable_region": {
+    "sequence_shuffle_seed": 20261127,
+    "min_replay_interval_ms": 120000,
+    "spot_check_ratio": 0.05
+  }
+}

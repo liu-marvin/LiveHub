@@ -1,0 +1,156 @@
+"""Bounded playback scheduler: prepare / switch / fallback / record_play.
+
+DRY-RUN only: switch() records an intent, never a physical scene swap.
+fallback() is the SOLE no-signal entry point, in the frozen order:
+last-frame freeze -> transition clip -> baseline loop -> safety state.
+Bounded queue <= 20 pending items; switch rate <= 12 per minute.
+play_event has no append-only trigger, so DELETE is logically forbidden:
+removing a row would let play_seq be reused and break reconciliation.
+"""
+from __future__ import annotations
+
+import sqlite3
+import threading
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any
+
+from infra.idem import make_key
+from infra.timebase import wall_ms
+
+from .obs_client import ObsReceipt, RestrictedObsClient
+from .safe_scene import check_ai_label
+
+MAX_QUEUE = 20
+MAX_SWITCH_PER_MIN = 12
+FALLBACK_ORDER = ("last_frame_freeze", "transition_clip", "baseline_loop", "safe_state")
+
+
+@dataclass(frozen=True)
+class Prepared:
+    clip_id: str
+    ai_label_state: str
+    prepared_at_ms: int
+    index_verified: bool
+
+
+@dataclass
+class _Runtime:
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    pending: deque = field(default_factory=lambda: deque(maxlen=MAX_QUEUE))
+    switch_ts: deque = field(default_factory=deque)
+
+
+_RUNTIME = _Runtime()
+
+
+def reset_runtime() -> None:
+    with _RUNTIME.lock:
+        _RUNTIME.pending.clear()
+        _RUNTIME.switch_ts.clear()
+
+
+def ensure_runtime(state: Any) -> None:
+    """Attach the bounded queue handles to app state without importing it."""
+    if not hasattr(state, "play_queue"):
+        state.play_queue = _RUNTIME.pending
+    if not hasattr(state, "switch_log"):
+        state.switch_log = _RUNTIME.switch_ts
+
+
+def prepare(clip_id: str, indexes: dict) -> Prepared:
+    by_clip = (indexes or {}).get("by_clip_id") or {}
+    if clip_id not in by_clip:
+        raise ValueError(f"clip {clip_id} not present in by_clip_id index")
+    return Prepared(clip_id=clip_id, ai_label_state="present",
+                    prepared_at_ms=wall_ms(), index_verified=True)
+
+
+def _within_switch_budget(now_ms: int) -> bool:
+    log = _RUNTIME.switch_ts
+    while log and now_ms - log[0] > 60_000:
+        log.popleft()
+    return len(log) < MAX_SWITCH_PER_MIN
+
+
+def switch(prepared: Prepared, mode: str) -> ObsReceipt:
+    """Record a switch intent; enforce <= 12 switches per minute."""
+    with _RUNTIME.lock:
+        now = wall_ms()
+        if not _within_switch_budget(now):
+            return ObsReceipt(accepted=False, dry_run=True,
+                              detail="switch rate cap (12/min) reached; intent dropped")
+        _RUNTIME.switch_ts.append(now)
+        _RUNTIME.pending.append({"clip_id": prepared.clip_id, "mode": mode,
+                                 "prepared_at_ms": prepared.prepared_at_ms})
+    # Restricted adapter: read-only probe, no scene swap, no AI mark write.
+    return RestrictedObsClient().call("GetCurrentProgramScene")
+
+
+def fallback(reason: str, state: Any) -> dict[str, Any]:
+    """SOLE no-signal fallback entry. Prior stages are intent-only in DRY-RUN."""
+    conn = getattr(state, "conn", None)
+    env = getattr(state, "env", "DRY_RUN")
+    attempted: list[str] = []
+    for stage in FALLBACK_ORDER:
+        attempted.append(stage)
+        if stage != "safe_state":
+            # No real frame source available locally: record the stage as an
+            # intent and continue down the frozen chain.
+            continue
+        # Stable derived ids: event_id is never random, and trace_id must not
+        # collapse onto event_id.
+        eid = make_key("REQ", "fallback_label", reason)
+        eff_trace = make_key("REQ", "trace_fallback", reason)
+        status = check_ai_label(conn=conn, env=env,
+                                trace_id=eff_trace, event_id=eid)
+        return {
+            "applied_stage": stage,
+            "reason": reason,
+            "stages_tried": attempted,
+            "ai_label_visible": status.visible,
+            "frame_rejected": status.reject_frame,
+            "restore_audit_id": status.audit_id,
+            "dry_run": True,
+            "detail": "safety frame reached; prior stages recorded as intents only",
+        }
+    return {"applied_stage": "safe_state", "reason": reason,
+            "stages_tried": attempted, "ai_label_visible": False,
+            "frame_rejected": True, "restore_audit_id": None, "dry_run": True}
+
+
+def record_play(conn: sqlite3.Connection, room_id: str, clip_id: str,
+                ai_label_state: str, emergency_stop: int,
+                occurred_at_ms: int) -> int:
+    """Transaction-scoped MAX(play_seq)+1; return the new play_seq.
+
+    The MAX() read and the INSERT MUST share ONE BEGIN IMMEDIATE: under WAL
+    two writers could otherwise read the same MAX and collide on
+    UNIQUE(room_id, play_seq). A caller-owned transaction is joined rather
+    than nested, so the pair stays atomic either way.
+    """
+    owns_tx = not conn.in_transaction
+    if owns_tx:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(play_seq), -1) + 1 AS n FROM play_event WHERE room_id=?",
+            (room_id,),
+        ).fetchone()
+        seq = int(row["n"])
+        now = wall_ms()
+        conn.execute(
+            "INSERT INTO play_event"
+            "(play_id,room_id,play_seq,clip_id,ai_label_state,emergency_stop,"
+            " user_hash,text_redacted,occurred_at_ms,created_at_ms) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (f"play-{room_id}-{seq}", room_id, seq, clip_id, ai_label_state,
+             int(emergency_stop), None, None, int(occurred_at_ms), now),
+        )
+        if owns_tx:
+            conn.execute("COMMIT")
+        return seq
+    except Exception:
+        if owns_tx and conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise

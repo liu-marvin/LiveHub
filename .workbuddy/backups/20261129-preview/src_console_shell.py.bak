@@ -1,0 +1,198 @@
+"""Console single shell (port 8765): longest-prefix /api forwarding + local face.
+
+* ``/health``  -> ALWAYS 200 (liveness only, no dependency checks).
+* ``/ready``   -> own route table loaded + local read-only DB connections OK;
+                  NEVER probes A/B upstreams (D-B2 / D-B6).
+* ``/api/{path:path}`` -> full-method dispatch; ``/api`` also handled.
+* ``/``, ``/console-a``, ``/console-b``, ``/app.js`` -> static skeletons.
+
+Shell-built errors use the unified envelope. Forwarded responses pass upstream
+status + body through verbatim (baseline 9.2: keep upstream ``code``, never
+swallow an error).  ``env`` / ``provider_mode`` are server-written: a client
+that supplies them gets one unified 422 envelope; the only exception is the
+read-only ``/api/audit?env=`` *filter* (audit env colouring, baseline 9.1).
+"""
+from __future__ import annotations
+
+import json
+import uuid
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
+
+from shared_core.policy_config import assert_client_safe, load_policy
+
+from . import local_api, proxy, ratelimit
+from .envelope import envelope_err, envelope_ok, new_trace_id
+from .routes import AUDIT_PATH, PREVIEW_PREFIX, RouteTable
+
+_PAGES_DIR = Path(__file__).resolve().parent / "pages"
+_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"]
+_SERVER_WRITTEN = frozenset({"env", "provider_mode"})
+
+
+def _client_field_guard(
+    path: str, query: dict[str, str], body: bytes, trace_id: str
+) -> JSONResponse | None:
+    """Reject client-supplied server-written fields with ONE 422 envelope."""
+    leaked_q = _SERVER_WRITTEN.intersection(query)
+    # /api/audit uses `env` as a read-only filter, not as an attempt to set the
+    # runtime environment; it is the single documented exemption.
+    audit_env_filter = (
+        (path == AUDIT_PATH or path.startswith(AUDIT_PATH + "/"))
+        and leaked_q == {"env"}
+    )
+    if leaked_q and not audit_env_filter:
+        return envelope_err(
+            422, "server-written fields must not be supplied by client", trace_id
+        )
+    if body:
+        try:
+            parsed = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            parsed = None
+        if isinstance(parsed, dict):
+            try:
+                assert_client_safe(parsed)
+            except ValueError as exc:
+                return envelope_err(422, str(exc), trace_id)
+    return None
+
+
+def _serve_page(pages_dir: Path, name: str, media_type: str, trace_id: str) -> Response:
+    try:
+        content = (pages_dir / name).read_bytes()
+    except OSError:
+        return envelope_err(404, f"static page not found: {name}", trace_id)
+    return Response(content=content, media_type=media_type)
+
+
+def create_app(
+    routes: RouteTable | None = None,
+    *,
+    policy: dict | None = None,
+    transport: proxy.Transport | None = None,
+    bases: dict[str, str] | None = None,
+    pages_dir: Path | None = None,
+) -> FastAPI:
+    """Build the shell. All collaborators are injectable for offline tests."""
+    table = routes if routes is not None else RouteTable()
+    try:
+        cfg = policy if policy is not None else load_policy()
+    except (OSError, ValueError):
+        cfg = {}
+    tx = transport
+    target_bases = bases
+    pdir = pages_dir if pages_dir is not None else _PAGES_DIR
+    app = FastAPI(title="liveHub console shell / DRY-RUN", version="2.0.0")
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(request: Request, exc: RequestValidationError):
+        # Framework-level validation must still keep the unified envelope.
+        return envelope_err(422, f"invalid request payload: {exc}", uuid.uuid4().hex)
+
+    @app.get("/health")
+    def health() -> dict:
+        # Liveness only: constant 200, no dependency of any kind.
+        return envelope_ok({"status": "ok", "env": "DRY_RUN"}, uuid.uuid4().hex)
+
+    @app.get("/ready")
+    def ready() -> Any:
+        tid = uuid.uuid4().hex
+        checks: dict[str, Any] = {
+            "routes_loaded": len(table) > 0,
+            "route_count": len(table),
+            "upstream_probe": "skipped (shell never probes A/B)",
+            **local_api.probe_local_db(cfg),
+        }
+        checks["ready"] = bool(
+            checks["routes_loaded"] and checks.get("audit_db_b") and checks.get("alert_db_m")
+        )
+        if not checks["ready"]:
+            return envelope_err(503, "not ready", tid)
+        return envelope_ok(checks, tid)
+
+    async def _dispatch(request: Request, path: str) -> Response:
+        full_path = "/api/" + path if path else "/api"
+        query = dict(request.query_params)
+        body = await request.body()
+        raw_headers = {k.lower(): v for k, v in request.headers.items()}
+        trace_id = new_trace_id(raw_headers)
+        try:
+            guard = _client_field_guard(full_path, query, body, trace_id)
+            if guard is not None:
+                return guard
+
+            # P2: opt-in token bucket. Disabled by default so existing callers
+            # are byte-for-byte unchanged; keyed by client IP (no secrets).
+            client_key = request.client.host if request.client else "unknown"
+            allowed, _obs = ratelimit.check(cfg, f"{client_key}|{full_path}")
+            if not allowed:
+                return envelope_err(429, "rate limit exceeded", trace_id)
+
+            route = table.resolve(full_path, query)
+            # D-B6: /api/preview/* is prefix-covered in the table (target=B) but
+            # is NOT wired to B this round. Intercept BEFORE the target branch so
+            # an explicit 404 is returned and no network call is ever attempted.
+            if full_path.startswith(PREVIEW_PREFIX):
+                return envelope_err(
+                    404, "preview endpoint not implemented this round (D-B6)", trace_id
+                )
+            if route.target == "local":
+                local = local_api.handle_local(full_path, query, policy=cfg, trace_id=trace_id)
+                if local is None:
+                    return envelope_err(
+                        404, f"no console route implemented: {full_path}", trace_id
+                    )
+                return JSONResponse(status_code=local.status_code, content=local.payload)
+
+            result = proxy.forward(
+                route,
+                request.method,
+                query,
+                body,
+                raw_headers,
+                transport=tx,
+                bases=target_bases,
+                policy=cfg,
+            )
+            return Response(
+                content=result.content,
+                status_code=result.status_code,
+                headers=proxy.response_headers(result.headers),
+            )
+        except Exception as exc:
+            # Shell's own failure -> unified envelope, never a bare HTML 500.
+            return envelope_err(
+                503, f"console shell error: {type(exc).__name__}: {exc}", trace_id
+            )
+
+    async def _dispatch_root(request: Request) -> Response:
+        return await _dispatch(request, "")
+
+    app.add_api_route("/api/{path:path}", _dispatch, methods=_METHODS)
+    app.add_api_route("/api", _dispatch_root, methods=_METHODS)
+
+    @app.get("/", include_in_schema=False)
+    def index() -> Response:
+        return _serve_page(pdir, "console_a.html", "text/html", uuid.uuid4().hex)
+
+    @app.get("/console-a", include_in_schema=False)
+    def console_a() -> Response:
+        return _serve_page(pdir, "console_a.html", "text/html", uuid.uuid4().hex)
+
+    @app.get("/console-b", include_in_schema=False)
+    def console_b() -> Response:
+        return _serve_page(pdir, "console_b.html", "text/html", uuid.uuid4().hex)
+
+    @app.get("/app.js", include_in_schema=False)
+    def app_js() -> Response:
+        return _serve_page(pdir, "app.js", "application/javascript", uuid.uuid4().hex)
+
+    return app
+
+
+app = create_app()

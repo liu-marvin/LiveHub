@@ -1,0 +1,69 @@
+"""Console shell unified envelope.
+
+Field names are byte-for-byte identical to ``content_factory.api`` (A side):
+``{code, message, data, trace_id, ts}``.  Success requires BOTH HTTP 2xx AND
+``code == 0`` (baseline 9.2); the shell NEVER rewrites an upstream ``code``.
+
+The shell deliberately imports no timebase module: the dependency iron law
+allows only the shared DB helper from that layer, so the ISO8601 wire format
+produced by ``iso8601(wall_ms())`` is reproduced here with the stdlib, keeping
+the exact same shape (UTC, trailing ``Z``).
+"""
+from __future__ import annotations
+
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from fastapi.responses import JSONResponse
+
+# Same mapping as A side; 404 is added for shell-only "not implemented" routes
+# (/api/preview/* and the /api fallback, both D-B6).
+HTTP_BY_CODE = {
+    0: 200,
+    400: 400,
+    401: 401,
+    403: 403,
+    404: 404,
+    409: 409,
+    422: 422,
+    503: 503,
+}
+
+
+def _iso8601_now() -> str:
+    """Mirror the A-side ``iso8601(wall_ms())`` wire format with stdlib only."""
+    ms = time.time_ns() // 1_000_000
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def new_trace_id(headers: dict[str, str] | None = None) -> str:
+    """Reuse a caller-supplied X-Request-Id when present, else mint one."""
+    if headers:
+        rid = headers.get("X-Request-Id") or headers.get("x-request-id")
+        if rid:
+            return rid
+    return uuid.uuid4().hex
+
+
+def envelope_payload(code: int, message: str, data: Any, trace_id: str) -> dict:
+    """The single dict shape used by every console-built response."""
+    return {
+        "code": code,
+        "message": message,
+        "data": data,
+        "trace_id": trace_id,
+        "ts": _iso8601_now(),
+    }
+
+
+def envelope_ok(data: Any, trace_id: str) -> dict:
+    return envelope_payload(0, "ok", data, trace_id)
+
+
+def envelope_err(code: int, message: str, trace_id: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=HTTP_BY_CODE.get(code, 400),
+        content=envelope_payload(code, message, None, trace_id),
+    )

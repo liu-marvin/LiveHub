@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>livehub.b</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/marvin/Documents/liveHub/scripts/run_b.sh</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/marvin/Documents/liveHub</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- B 的状态机是进程内单例: KeepAlive 只拉起挂掉的进程, 不得同时存在两个实例 -->
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/tmp/livehub_b.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/livehub_b.err.log</string>
+</dict>
+</plist>

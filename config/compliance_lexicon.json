@@ -1,0 +1,27 @@
+{
+  "ref_version": "lex-2026-11-27-01",
+  "_comment": "compliance_check() single lexicon. Advertising-law terms are matched by descending priority, first hit wins. No 'test skip' switch exists.",
+  "advertising_law": [
+    {"term": "国家级", "priority": 100, "rule": "advertising_law"},
+    {"term": "最高级", "priority": 100, "rule": "advertising_law"},
+    {"term": "最佳", "priority": 95, "rule": "advertising_law"},
+    {"term": "第一品牌", "priority": 95, "rule": "advertising_law"},
+    {"term": "包治百病", "priority": 90, "rule": "advertising_law"},
+    {"term": "绝对", "priority": 80, "rule": "advertising_law"},
+    {"term": "100%", "priority": 80, "rule": "advertising_law"},
+    {"term": "全网最低", "priority": 85, "rule": "advertising_law"}
+  ],
+  "sensitive_topics": [
+    {"term": "投资回报", "rule": "sensitive_topic"},
+    {"term": "稳赚", "rule": "sensitive_topic"},
+    {"term": "医疗功效", "rule": "sensitive_topic"},
+    {"term": "治愈", "rule": "sensitive_topic"},
+    {"term": "违法", "rule": "sensitive_topic"},
+    {"term": "人身攻击", "rule": "sensitive_topic"}
+  ],
+  "product_db": {
+    "p001": {"name": "示例保温杯", "price": 99, "spec": "500ml", "claim": "保温12小时", "allowed_numbers": [99, 500, 12]},
+    "p002": {"name": "示例帆布包", "price": 59, "spec": "38cm", "claim": "可装15寸电脑", "allowed_numbers": [59, 38, 15]}
+  },
+  "_note": "product numbers are injected into scripts ONLY through variable slots, never free-text; compliance_check re-verifies each number against allowed_numbers."
+}

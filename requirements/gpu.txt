@@ -1,0 +1,7 @@
+# GPU host pins - install ONLY on the content-factory GPU machine (dependency iron law P-1).
+# Decision host (Mac, this repo) does NOT install these; the pin below records the
+# version actually validated on 2026-11-28 for reproduction on the Windows 4060 host.
+torch==2.9.1
+# FlashHead / Ming-TTS GGUF Q8 weights are downloaded from an internal source;
+# pin their paths via FLASHHEAD_MODEL_DIR / MING_TTS_GGUF env vars on that host.
+# Do NOT install this file on the Mac decision host; DRY_RUN gates do not need torch.

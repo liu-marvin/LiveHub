@@ -1,0 +1,4 @@
+# PLACEHOLDER ONLY. NEVER `-r gpu.txt` in this round.
+# No GPU / torch on the Mac decision host. When the real provider is enabled on
+# the A-side GPU machine, torch + FlashHead + Ming-TTS are pinned here and
+# installed ONLY on that host (dependency iron law P-1).

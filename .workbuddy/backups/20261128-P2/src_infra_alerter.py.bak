@@ -1,0 +1,34 @@
+"""DRY-RUN silent alerter: NEVER sends anything externally this round.
+
+Writes one append-only audit_event row with env='DRY_RUN' as a local trace.
+Real webhook / deadman / Alertmanager integration is out of scope (S7).
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+
+from .timebase import wall_ms
+
+
+def emit(conn: sqlite3.Connection, event_type: str, action: str, reason: str,
+         result: str = "degrade", subject_id: str = "", trace_id: str = "") -> str:
+    """Silent emission. Returns the audit event_id."""
+    now = wall_ms()
+    event_id = f"aud-{uuid.uuid4().hex}"
+    conn.execute(
+        "INSERT INTO audit_event"
+        "(event_id,event_type,action,actor,actor_role,actor_source,subject_type,subject_id,"
+        " result,reason,trace_id,room_id,occurred_at,created_at,env,action_kind) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (event_id, event_type, action, "scheduler", "gate", "gate", "batch", subject_id,
+         result, reason, trace_id or event_id, "default", now, now, "DRY_RUN", "other"),
+    )
+    return event_id
+
+
+def emit_payload(conn: sqlite3.Connection, payload: dict) -> str:
+    return emit(conn, str(payload.get("event_type", "policy_change")),
+                str(payload.get("action", "alert")),
+                json.dumps(payload, ensure_ascii=False, sort_keys=True))

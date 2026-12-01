@@ -1,0 +1,43 @@
+{
+  "_comment": "YAML 1.2 is a superset of JSON; this file intentionally uses the JSON subset so no PyYAML dependency is needed (D-12). Read with json.load().",
+  "schema_version": "2.0.0",
+  "fps": 25,
+  "audio_hz": 48000,
+  "audio_bitrate": "128k",
+  "loudnorm": "I=-16:TP=-1.5:LRA=11",
+  "seam_ms_min": 350,
+  "clip_duration_s": 8,
+  "resolution": {"width": 720, "height": 1280},
+  "_resolution_note": "720x1280 is the declared real vertical-video spec (V14). GPU-host throughput/SLA sign-off (T_success<=82s, daily>=200) remains a separate real-verify item and is not claimed by this declaration.",
+  "profiles": {
+    "bake": {
+      "container": "mp4",
+      "video_codec": "libx264",
+      "pix_fmt": "yuv420p",
+      "audio_codec": "aac",
+      "extra_video_args": [],
+      "extra_audio_args": []
+    },
+    "alpha": {
+      "container": "webm",
+      "video_codec": "libvpx-vp9",
+      "pix_fmt": "yuva420p",
+      "audio_codec": "libopus",
+      "extra_video_args": ["-auto-alt-ref", "0"],
+      "extra_audio_args": [],
+      "_note": "ffmpeg 9.0.2 downgrades yuva420p to yuv420p when the lavfi source has no alpha channel. Real alpha channel is pending GPU-host verification."
+    }
+  },
+  "legacy_profiles": ["legacy-v1-30fps"],
+  "legacy_policy": "read_only; no new production; no cross-spec concatenation",
+  "implicit_label_fields": ["issuer", "generated_at_ms", "content_digest"],
+  "gb45438_appendix_e_fields": [
+    "Label",
+    "ContentProducer",
+    "ProduceID",
+    "ReservedCode1",
+    "ContentPropagator",
+    "PropagateID",
+    "ReservedCode2"
+  ]
+}

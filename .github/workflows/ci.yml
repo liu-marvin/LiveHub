@@ -1,0 +1,95 @@
+# Static-architecture + DRY-RUN pipeline gate for System A + B + console.
+# This round is LOCAL DRY-RUN ONLY. CI passing here is a DEVELOPMENT gate,
+# NOT a LIVE release approval (Go-condition #0 sign-off is still No-Go).
+# No real OBS/DyHub, no LIVE, no canary/gray rollout, no release approval.
+#
+# Local equivalent (no git repo on the dev host yet):
+#   PYTHONPATH=src .venv/bin/python scripts/guard_all.py
+name: CI
+
+on: [push, pull_request, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      ENV: DRY_RUN
+      PROVIDER_MODE: dry_run
+      PYTHONPATH: src
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # Step 1 - venv
+      - name: Create venv
+        run: python -m venv .venv
+
+      # Step 2 - dependencies (dev.txt pulls base+web+worker; NEVER gpu.txt)
+      - name: Install dependencies (NO gpu.txt)
+        run: |
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -r requirements/dev.txt
+
+      # ffmpeg/ffprobe are the only real media anchor this round (D-7);
+      # smoke_pipeline.py really invokes them.
+      - name: Ensure ffmpeg/ffprobe present
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg
+          fi
+          ffmpeg -version | head -1
+          ffprobe -version | head -1
+
+      # Step 3 - lint
+      - name: ruff check
+        run: .venv/bin/ruff check src tests scripts
+
+      # Step 4 - unit/contract/integration/guard tests
+      - name: pytest
+        run: .venv/bin/python -m pytest -q
+
+      # Step 5 - seven static guards + violation-sample self-test (FAIL = non-zero)
+      - name: static architecture guards
+        run: .venv/bin/python scripts/guard_all.py
+
+      # Step 6 - one-shot DRY-RUN end-to-end (eight stages -> bundle -> ACTIVE)
+      - name: smoke pipeline (--count 2)
+        run: PYTHONPATH=src .venv/bin/python scripts/smoke_pipeline.py --count 2
+
+      # Step 7 - resume: injected crash at RENDERED, restart replays from that
+      # stage (attempt<=2), no duplicate events / cost. Pure local DRY-RUN tmpdir.
+      - name: smoke resume (--count 3)
+        run: PYTHONPATH=src .venv/bin/python scripts/smoke_resume.py --count 3
+
+      # Step 8 - unified API envelope + request_id replay + scheduler pause/resume.
+      # NOTE: smoke_api_scheduler.py emits a StarletteDeprecationWarning on
+      # stderr (httpx + starlette.testclient); it is NOT a failure — exit code 0.
+      # Never escalate warnings to errors here (no warnings-as-errors flag/env).
+      # httpx==0.29.0 is in requirements/dev.txt (D-19); all smokes are
+      # local DRY-RUN, temp workdirs, disposable.
+      - name: smoke api + scheduler (warning on stderr is non-fatal)
+        run: PYTHONPATH=src .venv/bin/python scripts/smoke_api_scheduler.py
+
+      # Step 9 - V15 pause/resume gate (D-25): 3 consecutive failures pause and
+      # emit one audit row, no auto-resume, explicit resume really resumes
+      # production, a success resets the streak. Pure local DRY-RUN tmpdir.
+      - name: smoke pause gate (V15 / D-25)
+        run: PYTHONPATH=src .venv/bin/python scripts/smoke_pause_gate.py
+
+      # Step 10 - A->B end-to-end DRY-RUN smoke. QA-owned script, MOUNTED only
+      # (never created here). Local equivalent: verify.sh [6/7].
+      # No server, no port, no real OBS/DyHub, no LIVE.
+      - name: A→B end-to-end DRY-RUN smoke
+        run: PYTHONPATH=src .venv/bin/python scripts/smoke_ab_pipeline.py
+
+      # Step 11 - console + B contract smoke. Local verify.sh [7/7] additionally
+      # passes an independent --basetemp because the WorkBuddy sandbox shim
+      # leaves a stale pytest base dir (FileExistsError); CI runners do not need
+      # that workaround. Script/test names and PYTHONPATH match verify.sh.
+      - name: console + B contract smoke
+        run: PYTHONPATH=src .venv/bin/python -m pytest -q tests/unit/test_console_contract.py tests/unit/test_b_api_contract.py

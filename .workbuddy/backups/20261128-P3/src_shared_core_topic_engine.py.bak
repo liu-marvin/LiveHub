@@ -1,0 +1,89 @@
+"""Topic engine L1/L2 only (L3 LLM removed by U-5).
+
+Owns intent/role/topic runtime truth via intent_taxonomy, the single mapping
+source (D-2). Pure deterministic expansion - no models, no randomness.
+"""
+from __future__ import annotations
+
+from itertools import product
+
+from .provider_ports import Script
+from .variable_template import fill, slots_in
+
+
+class TopicError(ValueError):
+    pass
+
+
+def decorate(template_meta: dict, taxonomy: dict) -> dict:
+    """Materialise semantic.intent / role / topic from a template's metadata."""
+    intent = str(template_meta["intent"])
+    items = {i["intent"]: i for i in taxonomy["items"]}
+    if intent not in items:
+        raise TopicError(f"intent {intent!r} not in intent_taxonomy {taxonomy['ref_version']}")
+    it = items[intent]
+    role = str(template_meta.get("role") or it["role"])
+    if role not in taxonomy["role_values"]:
+        raise TopicError(f"role {role!r} not in role_values")
+    return {"intent": intent, "role": role, "topic": str(template_meta.get("topic") or it["topic"])}
+
+
+def expand(matrix: dict, taxonomy: dict, count: int, offset: int = 0,
+           out_dir: str = "", product_db: dict | None = None) -> list[Script]:
+    """L1/L2 Cartesian expansion. Deterministic: (offset, count) selects a stable slice.
+
+    Combination order is fixed by config order, so a replayed batch_id never
+    produces different scripts (V7).
+    """
+    if count <= 0 or offset < 0:
+        raise TopicError("count must be > 0 and offset >= 0")
+    slot_names = list(matrix["variable_slots"].keys())
+    slot_values = [matrix["variable_slots"][k] for k in slot_names]
+    variant_ids = list(matrix["expression_variants"].keys())
+    combos = product(matrix["templates"], product(*slot_values), variant_ids)
+    total = 1
+    for vals in slot_values:
+        total *= len(vals)
+    total *= len(matrix["templates"]) * len(variant_ids)
+    if offset + count > total:
+        raise TopicError(f"matrix exhausted: offset={offset} count={count} total={total}")
+
+    scripts: list[Script] = []
+    for idx, (tpl, values, variant_id) in enumerate(combos):
+        if idx < offset:
+            continue
+        if len(scripts) >= count:
+            break
+        slot_map = dict(zip(slot_names, values, strict=True))
+        product_id = slot_map.get("商品名", "")
+        # Product names/specs come from the versioned product DB, NEVER free text.
+        if product_db and product_id in product_db:
+            display = str(product_db[product_id]["name"])
+            numbers = tuple(int(n) for n in product_db[product_id]["allowed_numbers"])
+        else:
+            display, numbers = product_id, ()
+        # Only the slots actually referenced by this template are passed to
+        # fill(): variable_template rejects out-of-range slot values.
+        resolved = {k: slot_map[k] for k in slots_in(str(tpl["text"]))}
+        if "商品名" in resolved:
+            resolved["商品名"] = display
+        suffix = str(matrix["expression_variants"][variant_id].get("suffix", ""))
+        text = fill(str(tpl["text"]), resolved) + suffix
+        semantic = decorate(tpl, taxonomy)
+        scripts.append(Script(
+            clip_id=f"clip-{offset + len(scripts):08d}",
+            text=text,
+            template_id=str(tpl["template_id"]),
+            tone=str(tpl["tone"]),
+            expression=str(tpl["expression"]),
+            intent=semantic["intent"],
+            role=semantic["role"],
+            topic=semantic["topic"],
+            product_id=product_id,
+            product_numbers=numbers,
+            slot_values=resolved,
+            variant_id=variant_id,
+            ref_versions={"intent_taxonomy": taxonomy["ref_version"]},
+            out_dir=out_dir,
+        ))
+    return scripts

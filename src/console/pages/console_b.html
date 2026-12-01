@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<!--
+  console-B profile skeleton (real runtime). Pure static: no build chain, no framework CDN.
+  The emergency-stop button is a PERMANENT top-bar first-class action: never
+  disabled, never behind an extra authorisation gate (baseline 9.4 / 10).
+  Streaming is real RTMP only; no RTMP endpoint means play() is refused.
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>liveHub 控制台 · B 播出导演</title>
+<style>
+  :root { --line:#d9dee6; --ink:#1d2430; --muted:#5b6675; --bg:#f6f8fb; --card:#fff; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+         color:var(--ink); background:var(--bg); }
+  header.top { display:flex; align-items:center; gap:16px; padding:12px 20px; background:#12243d; color:#fff; }
+  header.top h1 { font-size:16px; margin:0; font-weight:600; }
+  header.top nav { margin-left:auto; display:flex; gap:8px; align-items:center; }
+  header.top a { color:#cfe0f5; text-decoration:none; padding:4px 10px; border:1px solid #3a567c; border-radius:6px; font-size:13px; }
+  header.top a[aria-current="page"] { background:#2b4a74; color:#fff; }
+  /* Header env/mode dropdown: click the badge to open it. */
+  .env-switch { position:relative; display:inline-flex; align-items:center; }
+  button.env-trigger { display:inline-flex; align-items:center; gap:4px; padding:0;
+                       background:transparent; border:0; cursor:pointer; }
+  button.env-trigger:focus-visible { outline:2px solid #ffd76a; outline-offset:3px; border-radius:999px; }
+  .env-caret { color:#cfe0f5; font-size:10px; line-height:1; }
+  .env-menu { position:absolute; right:0; top:calc(100% + 10px); z-index:60; width:330px;
+              background:#fff; color:var(--ink); border:1px solid var(--line); border-radius:10px;
+              box-shadow:0 14px 34px rgba(8,22,42,.25); padding:12px; text-align:left; }
+  .env-menu[hidden] { display:none; }
+  .env-menu h3 { margin:0 0 4px; font-size:13px; font-weight:600; }
+  .env-menu .hint { margin:0 0 10px; }
+  button.env-opt { display:block; width:100%; text-align:left; cursor:pointer; color:var(--ink);
+                   background:#fbfcfe; border:1px solid var(--line); border-radius:8px;
+                   padding:8px 10px; margin-bottom:6px; font-size:13px; }
+  button.env-opt:hover { border-color:#2b4a74; }
+  button.env-opt[aria-checked="true"] { border-color:#2b4a74; background:#e5effa; }
+  button.env-opt .opt-name { font-weight:600; }
+  button.env-opt .opt-desc { display:block; color:var(--muted); font-size:12px; margin-top:2px; }
+  .env-menu label.env-label { display:block; color:var(--muted); font-size:12px; margin:8px 0 4px; }
+  .env-menu input { width:100%; }
+  .env-note { margin-top:8px; color:var(--muted); font-size:12px; white-space:pre-wrap; }
+  /* First-class emergency stop: always enabled, no confirm, no extra gate. */
+  button.estop { background:#b31717; color:#fff; border:2px solid #ff8a8a; border-radius:8px;
+                 padding:9px 18px; font-size:14px; font-weight:700; cursor:pointer; letter-spacing:.5px; }
+  button.estop:hover { background:#d11f1f; }
+  button.estop:focus-visible { outline:3px solid #ffd76a; outline-offset:2px; }
+  main { max-width:1180px; margin:0 auto; padding:20px; display:grid; gap:16px; }
+  section.card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  section.card > h2 { font-size:15px; margin:0 0 12px; font-weight:600; }
+  .hint { color:var(--muted); font-size:12px; margin:0 0 12px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; }
+  .tile { border:1px solid var(--line); border-radius:8px; padding:10px; background:#fbfcfe; }
+  .tile .k { font-size:12px; color:var(--muted); }
+  .tile .v { font-size:18px; font-weight:600; margin-top:4px; }
+  .badge { display:inline-flex; align-items:center; gap:5px; padding:2px 9px; border-radius:999px;
+           font-size:12px; font-weight:600; border:1px solid currentColor; }
+  .badge-icon { font-size:11px; }
+  .row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+  button.act { border:1px solid #2b4a74; background:#2b4a74; color:#fff; border-radius:7px;
+               padding:7px 14px; cursor:pointer; font-size:13px; }
+  button.act.secondary { background:#fff; color:#2b4a74; }
+  input, select, textarea { border:1px solid var(--line); border-radius:6px; padding:6px 9px; font-size:13px; }
+  textarea { width:100%; min-height:60px; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; }
+  #global-error { display:none; padding:10px 14px; border-radius:8px; background:#fdeaea;
+                  color:#a12626; border:1px solid #e6b3b3; font-size:13px; }
+  .state-strip { display:flex; gap:8px; flex-wrap:wrap; }
+  .idem { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px;
+          background:#eef1f5; padding:2px 7px; border-radius:5px; }
+  /* Local DRY-RUN playback preview (real mp4 from the ACTIVE bundle). */
+  .preview-layout { display:flex; gap:14px; flex-wrap:wrap; align-items:flex-start; }
+  .preview-stage { flex:1 1 440px; min-width:280px; }
+  #preview-video { width:100%; max-height:320px; display:block; background:#0b1119;
+                   border:1px solid var(--line); border-radius:8px; }
+  .preview-side { flex:1 1 250px; min-width:220px; display:grid; gap:9px; align-content:start; }
+  .preview-side select { width:100%; }
+  .preview-meta { font-size:12px; color:var(--muted); line-height:1.7; word-break:break-all; }
+  .presets { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:10px; }
+  button.preset { border:1px solid #2b4a74; background:#f2f6fc; color:#2b4a74;
+                  border-radius:999px; padding:5px 13px; cursor:pointer; font-size:13px; }
+  button.preset:hover { background:#e2ecf9; }
+  button.preset[aria-pressed="true"] { background:#2b4a74; color:#fff; }
+  .log-wrap { max-height:190px; overflow:auto; margin-top:10px; }
+  footer { max-width:1180px; margin:0 auto; padding:0 20px 28px; color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body data-profile="B">
+<header class="top">
+  <h1>liveHub 控制台 · 播出导演 (B)</h1>
+  <!-- 紧急制动：顶栏常驻一级操作，不置灰、不设额外授权门槛 -->
+  <button class="estop" id="btn-estop" type="button" aria-label="紧急制动，立即切安全态">紧急制动</button>
+  <span id="estop-live" role="status" aria-live="assertive"></span>
+  <nav>
+    <div class="env-switch" id="env-switch">
+      <button class="env-trigger" id="env-badge" type="button" aria-haspopup="menu"
+              aria-expanded="false" aria-controls="env-menu"
+              aria-label="运行环境 / 模式，点击展开切换"></button>
+      <div class="env-menu" id="env-menu" role="menu" aria-label="运行环境 / 模式" hidden>
+        <h3>运行环境 / 模式</h3>
+        <p class="hint">未配置 RTMP 时为未就绪；配置通过 <code>POST /api/mode</code> 生效，仅存进程内存。</p>
+        <button class="env-opt" id="env-opt-live" type="button" role="menuitemradio"
+                aria-checked="false" data-mode="live">
+          <span class="opt-name">◆ LIVE（真实推流）</span>
+          <span class="opt-desc">必须填写 RTMP 地址；由 ffmpeg 循环推流，缺配置直接失败。</span>
+        </button>
+        <label class="env-label" for="env-rtmp">RTMP 地址（必填，仅存进程内存）</label>
+        <input id="env-rtmp" type="text" size="36" autocomplete="off" placeholder="rtmp://…/live/推流码">
+        <div class="env-note" id="env-note" role="status" aria-live="polite"></div>
+      </div>
+    </div>
+    <a href="/console-a">A 内容工厂</a>
+    <a href="/console-b" aria-current="page">B 播出导演</a>
+  </nav>
+</header>
+
+<main>
+  <div id="global-error" role="alert" aria-live="assertive"></div>
+
+  <!-- B: 状态机总览 -->
+  <section class="card" id="sec-state">
+    <h2>状态机总览</h2>
+    <p class="hint">数据源 <code>GET /api/status?profile=B</code>；状态三重编码（颜色 + 图标 + 文字）。</p>
+    <div class="grid" id="state-facts"><div class="state-strip" id="state-badges"></div></div>
+  </section>
+
+  <!-- B: 事件测试台（全站唯一 /api/event 入口） -->
+  <section class="card" id="sec-event">
+    <h2>事件测试台 <span class="hint">（全站唯一 <code>POST /api/event</code> 入口）</span></h2>
+    <p class="hint">
+      幂等意图 ID 由客户端 <code>crypto.randomUUID()</code> 在<strong>提交意图时生成一次</strong>并写入组件状态；
+      失败重试<strong>复用同一键</strong>，仅点「新意图」才换新，避免 B 侧重复去重命中。
+    </p>
+    <div class="row" style="margin-bottom:10px">
+      <span>当前意图 ID</span><span id="event-intent" class="idem">（尚未生成）</span>
+      <button class="act secondary" id="btn-new-intent" type="button">新意图</button>
+    </div>
+    <div class="presets" id="event-presets" role="group" aria-label="快捷测试事件">
+      <button class="preset" type="button" data-preset="enter">新用户进场</button>
+      <button class="preset" type="button" data-preset="chat">用户交流</button>
+      <button class="preset" type="button" data-preset="gift">用户刷礼物</button>
+      <button class="preset" type="button" data-preset="question">用户提问</button>
+      <button class="preset" type="button" data-preset="idle">冷场</button>
+      <span class="hint">一键填充并立即提交；每次点击都会换新意图 ID，避免被 B 侧幂等去重判为重放。</span>
+    </div>
+    <div class="grid" style="margin-bottom:10px">
+      <label>kind <input id="ev-kind" value="comment" size="14"></label>
+      <label>source <input id="ev-source" value="console" size="14"></label>
+      <label>text <input id="ev-text" value="DRY-RUN 测试事件" size="26"></label>
+      <label>user <input id="ev-user" value="" size="14" placeholder="观众标识"></label>
+      <label>intent <input id="ev-intent" value="" size="14" placeholder="greeting / price / thanks"></label>
+    </div>
+    <div class="row">
+      <button class="act" id="btn-event" type="button">提交意图</button>
+      <span id="event-state" class="state-strip"></span>
+    </div>
+    <pre id="event-result" class="hint" style="white-space:pre-wrap"></pre>
+    <div class="log-wrap">
+      <table>
+        <thead><tr><th>时间</th><th>事件</th><th>意图 ID</th><th>受理结果</th><th>命中切片</th></tr></thead>
+        <tbody id="event-log"><tr><td colspan="5">暂无事件测试记录</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- B: 本地真实 mp4 播放预览 + /api/recover -->
+  <section class="card" id="sec-safe">
+    <h2>安全态预览与恢复</h2>
+    <p class="hint">
+      本地 DRY-RUN <strong>播放预览</strong>：壳内读取 ACTIVE bundle 的真实 mp4
+      （<code>GET /api/preview/clips</code> 列表、<code>GET /api/preview/{clip_id}</code> 媒体，
+      支持 HTTP Range 206 拖动进度）。<strong>不是直播流</strong>、不外连、不经过 A/B 上游；
+      0 黑帧 / LCP / INP / WCAG 等体验指标仍登记【待真机验证】，不声称通过。
+      事件测试命中切片后会自动切到该切片预览。
+    </p>
+    <div class="preview-layout">
+      <div class="preview-stage">
+        <video id="preview-video" controls preload="metadata" playsinline muted></video>
+        <div id="preview-state" class="state-strip" style="margin-top:8px"></div>
+      </div>
+      <div class="preview-side">
+        <label for="preview-clip">预览切片</label>
+        <select id="preview-clip"><option value="">加载中…</option></select>
+        <div class="row">
+          <button class="act" id="btn-preview-play" type="button">播放选中切片</button>
+          <button class="act secondary" id="btn-preview-refresh" type="button">刷新列表</button>
+        </div>
+        <div class="preview-meta" id="preview-meta">
+          ACTIVE bundle：<span id="preview-bundle">-</span><br>
+          切片数：<span id="preview-count">-</span> · 时长：<span id="preview-duration">-</span><br>
+          载体：本地 mp4 · Range 206：已实现 · 直播流：未接入
+        </div>
+      </div>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <span>恢复意图 ID</span><span id="recover-intent" class="idem">（尚未生成）</span>
+      <button class="act" id="btn-recover" type="button">恢复 AI_LIVE（POST /api/recover）</button>
+      <button class="act secondary" id="btn-new-recover-intent" type="button">新意图</button>
+      <span id="recover-state" class="state-strip"></span>
+    </div>
+  </section>
+
+  <!-- B: 推流控制（RTMP / 模式切换） -->
+  <section class="card" id="sec-stream">
+    <h2>推流控制（真实 RTMP）</h2>
+    <p class="hint">
+      用 ffmpeg 将选中切片循环推到 RTMP（如抖音直播推流地址）；未配置 RTMP 或媒体文件缺失时 play() 直接拒绝。
+      RTMP 地址仅存于进程内存、快照中脱敏，不落库。配置不修改配置文件。
+    </p>
+    <div class="row" style="margin-bottom:10px">
+      <span>当前</span><span id="stream-state" class="state-strip"></span>
+    </div>
+    <div class="row" style="margin-bottom:10px">
+      <button class="act" id="btn-mode-live" type="button">配置 LIVE / RTMP</button>
+      <label>RTMP 地址 <input id="stream-rtmp" value="" size="48" placeholder="rtmp://…/live/<推流码>"></label>
+    </div>
+    <div class="row" style="margin-bottom:10px">
+      <label>切片 ID <input id="stream-clip" value="" size="24" placeholder="留空=最近播放的切片"></label>
+      <button class="act" id="btn-stream-play" type="button">开始推流</button>
+      <button class="act secondary" id="btn-stream-stop" type="button">停止推流</button>
+      <span id="stream-action-state" class="state-strip"></span>
+    </div>
+    <pre id="stream-result" class="hint" style="white-space:pre-wrap"></pre>
+  </section>
+
+  <!-- B: 告警面板（薄读 M 库） -->
+  <section class="card" id="sec-alerts">
+    <h2>告警面板（审计优先 · 真实投递）</h2>
+    <p class="hint">薄封装 <code>GET /api/alerts</code>；audit-first + delivered/retry，未配置目标标记 unconfigured，detail_json 不下发。</p>
+    <div class="row" style="margin-bottom:10px">
+      <button class="act secondary" id="btn-alerts" type="button">加载</button>
+      <span id="alerts-state" class="state-strip"></span>
+    </div>
+    <table>
+      <thead><tr><th>alert_id</th><th>severity</th><th>event_type</th><th>channel</th><th>delivered</th><th>occurred_at</th></tr></thead>
+      <tbody id="alerts-rows"></tbody>
+    </table>
+  </section>
+
+  <!-- 共享：审计中心（env 分色） -->
+  <section class="card" id="sec-audit">
+    <h2>审计中心（共享 · env 分色）</h2>
+    <p class="hint">只读 <code>GET /api/audit</code>；时序真值为自增 <code>audit_id</code>，<code>occurred_at</code> 仅作展示。</p>
+    <div class="row" style="margin-bottom:10px">
+      <label for="audit-env">env 筛选</label>
+      <select id="audit-env">
+        <option value="">全部</option>
+        <option value="GRAY">GRAY</option>
+        <option value="LIVE">LIVE</option>
+      </select>
+      <label for="audit-limit">条数</label>
+      <input id="audit-limit" type="number" min="1" max="200" value="20">
+      <button class="act secondary" id="btn-audit" type="button">加载</button>
+    </div>
+    <div id="audit-state" class="state-strip"></div>
+    <table>
+      <thead><tr><th>audit_id</th><th>env</th><th>event_type</th><th>action / result</th><th>occurred_at</th><th>trace_id</th></tr></thead>
+      <tbody id="audit-rows"></tbody>
+    </table>
+  </section>
+
+</main>
+
+<footer>console 单一壳 · profile B · 本地 DRY-RUN · 紧急制动为顶栏常驻一级操作</footer>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,62 @@
+"""OBS intent adapters for the local DRY-RUN. No outbound connection.
+
+A receipt only means the intent was recorded locally. It is NEVER mapped to
+a physical switch verdict and NEVER mapped to a QC pass. The restricted
+adapter is the default for read-only selection; the full adapter is the
+authorised brake path only.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+_READONLY_OPS = frozenset({
+    "GetVersion", "GetSceneList", "GetCurrentProgramScene",
+    "GetSceneItemList", "GetSourceActive", "GetInputSettings",
+})
+_SCENE_WRITE_OPS = frozenset({
+    "SetCurrentProgramScene", "SetSceneItemEnabled", "SetInputSettings",
+})
+_AI_MARK_OPS = frozenset({
+    "SetAiLabelVisible", "WriteAiLabelMark",
+})
+_RESTRICTED_DENY = _SCENE_WRITE_OPS | _AI_MARK_OPS
+
+
+@dataclass(frozen=True)
+class ObsReceipt:
+    accepted: bool
+    dry_run: bool
+    detail: str
+
+
+class RestrictedObsClient:
+    """Whitelist = read-only probes. No scene swap, no AI mark write."""
+
+    allowed_ops: frozenset[str] = _READONLY_OPS
+
+    def call(self, op: str, payload: dict[str, Any] | None = None) -> ObsReceipt:
+        if op in _RESTRICTED_DENY:
+            raise PermissionError(f"restricted adapter forbids operation: {op}")
+        if op not in self.allowed_ops:
+            raise PermissionError(f"operation not on restricted whitelist: {op}")
+        return ObsReceipt(
+            accepted=True,
+            dry_run=True,
+            detail=f"intent recorded locally: {op}; no physical change, not a pass verdict",
+        )
+
+
+class FullObsClient(RestrictedObsClient):
+    """Authorised brake path: scene swap + AI mark intents are permitted."""
+
+    allowed_ops: frozenset[str] = _READONLY_OPS | _RESTRICTED_DENY
+
+    def call(self, op: str, payload: dict[str, Any] | None = None) -> ObsReceipt:
+        if op not in self.allowed_ops:
+            raise PermissionError(f"operation not on full whitelist: {op}")
+        return ObsReceipt(
+            accepted=True,
+            dry_run=True,
+            detail=f"authorised intent recorded locally: {op}; DRY_RUN, not a pass verdict",
+        )

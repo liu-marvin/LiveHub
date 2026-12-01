@@ -1,0 +1,15 @@
+{
+  "ref_version": "it-2026-11-27-01",
+  "_comment": "Single source of truth for intent -> keywords, topic, role (D-2: explicit fields are runtime truth).",
+  "items": [
+    {"intent": "greeting", "keywords": ["你好", "欢迎", "来了", "刚进"], "topic": "开场", "role": "ack"},
+    {"intent": "price", "keywords": ["多少钱", "价格", "几块", "贵不贵"], "topic": "价格", "role": "core"},
+    {"intent": "feature", "keywords": ["卖点", "功能", "怎么用", "好用吗"], "topic": "卖点", "role": "core"},
+    {"intent": "spec", "keywords": ["容量", "规格", "多大", "尺寸"], "topic": "规格", "role": "core"},
+    {"intent": "thanks", "keywords": ["谢谢", "感谢", "辛苦了"], "topic": "收尾", "role": "tail"},
+    {"intent": "repeat", "keywords": ["再说一遍", "没听清", "重复"], "topic": "重复", "role": "repeat"},
+    {"intent": "general", "keywords": [], "topic": "通用", "role": "single"}
+  ],
+  "role_values": ["ack", "core", "tail", "repeat", "single"],
+  "default_role": "single"
+}

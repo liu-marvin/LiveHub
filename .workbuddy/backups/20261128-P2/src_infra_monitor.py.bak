@@ -1,0 +1,59 @@
+"""Four business probes, local-only DRY-RUN stubs. No outbound calls."""
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+from pathlib import Path
+
+from shared_core.policy_config import get as policy_get
+
+_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _ai_label_contract_intact() -> bool:
+    """Real readiness probe for the labelling contract (D-21).
+
+    A hardcoded True is a false green: guard G6 only inspects source text, it
+    does not prove UNIFIED_SPEC actually declares the Appendix-E seven fields.
+    """
+    try:
+        body = json.loads((_ROOT / "config" / "unified_spec.yaml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    fields = body.get("gb45438_appendix_e_fields", [])
+    return (body.get("schema_version") == "2.0.0"
+            and len(fields) == 7 and "Label" in fields
+            and "implicit_label_fields" in body)
+
+
+def probe(conn: sqlite3.Connection | None = None) -> dict:
+    """health / business / compliance / switch-failure probes."""
+    bundling = Path(str(policy_get("bundles_dir", "bundles")))
+    if not bundling.is_absolute():
+        bundling = _ROOT / bundling
+    active = bundling / "active_bundle.json"
+    checks = {
+        "ffmpeg": shutil.which("ffmpeg") is not None,
+        "ffprobe": shutil.which("ffprobe") is not None,
+        "db": conn is not None,
+        "active_bundle": active.exists(),
+        "provider_bound": True,  # registry.bind() fail-fast already ran at startup
+        "schema_version": False,
+        "ai_label": _ai_label_contract_intact(),
+        "switch_failure": False,
+    }
+    if conn is not None:
+        try:
+            row = conn.execute("SELECT COUNT(*) AS n FROM schema_version WHERE result='success'").fetchone()
+            checks["schema_version"] = bool(row and row["n"] >= 1)
+        except sqlite3.Error:
+            checks["schema_version"] = False
+    # D-21: active_bundle is an OBSERVATION item, NOT a readiness gate. A cold
+    # start has no ACTIVE bundle; making it a hard condition would deadlock the
+    # very first production batch. ai_label takes the sixth slot because P-8 /
+    # labelling compliance is a capability, not an output. See decisions.md.
+    checks["ready"] = all(checks[k] for k in
+                          ("ffmpeg", "ffprobe", "db", "provider_bound", "schema_version", "ai_label"))
+    checks["env"] = "DRY_RUN"
+    return checks

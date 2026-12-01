@@ -1,0 +1,536 @@
+"""Eight-stage Job state machine + idempotency + crash resume.
+
+Ordering contract: every stage writes its `enter` event BEFORE any side
+effect; the state advance happens only after the side effect succeeds. A crash
+between the two leaves `enter` without `success`, which resume() detects and
+re-runs with the next attempt (<=2). Replaying the SAME idem key is a no-op.
+"""
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import sqlite3
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from infra.idem import check_and_register, stage_idem_key, stage_key
+from infra.timebase import FakeClock, mono_delta_ms, mono_ns, wall_ms
+from shared_core.compliance_guard import compliance_check
+from shared_core.policy_config import get as policy_get
+from shared_core.provider_ports import MediaArtifact, Ports, Script
+from shared_core.unified_spec import Spec
+
+from . import bundle_builder
+from .bench_gate import check as gate_check
+from .expansion_matrix import assert_capacity, expand
+
+STAGES = ("DRAFT", "SCRIPTED", "TTS_DONE", "RENDERED", "NORMALIZED",
+          "COMPOSED", "QC_PASSED", "PUBLISHED")
+# Per-job production stages: each clip produces its own media artifact.
+PRE_STAGES = STAGES[:5]
+# Batch-level milestones: the immutable bundle is built ONCE, after EVERY
+# clip has reached NORMALIZED, then each job records its own stage events.
+# COMPOSED must NOT be inside the per-job PRE_STAGES loop: building the bundle
+# there would only see the clips processed so far (partial bundle).
+BUNDLE_STAGES = STAGES[5:]
+
+
+class ComplianceRejected(RuntimeError):
+    """Compliance failure is terminal for the clip; never retried into TTS."""
+
+
+@dataclass
+class JobContext:
+    conn: sqlite3.Connection
+    registry: dict
+    ports: Ports
+    spec: Spec
+    batch_id: str
+    bundles_dir: Path
+    clock: FakeClock
+    trigger_source: str = "manual"
+    job_ids: list[str] = field(default_factory=list)
+    scripts: dict[str, Script] = field(default_factory=dict)
+    artifacts: dict[str, dict] = field(default_factory=dict)
+    bundle_result: bundle_builder.BundleResult | None = None
+    provider_mode: str = "dry_run"
+    step_log: list[str] = field(default_factory=list)
+
+    @property
+    def clips_dir(self) -> Path:
+        return self.bundles_dir / f".staging-{self.batch_id.replace('-', '')[:12]}" / "clips"
+
+
+def _canon(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _digest(*parts: str) -> str:
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def compute_input_hash(script: Script, stage: str) -> str:
+    return _digest(stage, script.clip_id, script.text, script.template_id, script.variant_id)
+
+
+def _script_from_dict(d: dict) -> Script:
+    d = dict(d)
+    d["product_numbers"] = tuple(d.get("product_numbers", []))
+    # Forward/backward compatible: optional fields added after V2 may be
+    # absent in persisted rows, so fill them from the dataclass defaults.
+    fields = Script.__dataclass_fields__
+    kwargs = {}
+    for k, f in fields.items():
+        if k in d:
+            kwargs[k] = d[k]
+        elif f.default is not dataclasses.MISSING:
+            kwargs[k] = f.default
+        elif f.default_factory is not dataclasses.MISSING:  # type: ignore[misc]
+            kwargs[k] = f.default_factory()  # type: ignore[misc]
+    return Script(**kwargs)
+
+
+def _media_from_dict(d: dict) -> MediaArtifact:
+    return MediaArtifact(**{k: d[k] for k in MediaArtifact.__dataclass_fields__})
+
+
+def write_stage_event(conn: sqlite3.Connection, job_id: str, stage: str,
+                      attempt: int, event_type: str, input_hash: str,
+                      output_ref: str | None = None, elapsed_ms: int | None = None) -> None:
+    now = wall_ms()
+    conn.execute(
+        "INSERT OR IGNORE INTO job_stage_event"
+        "(idem_key,stage_idem_key,job_id,stage,attempt,event_type,input_hash,"
+        " output_ref,elapsed_ms,occurred_at_ms,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (stage_key(job_id, stage, attempt, event_type),
+         stage_idem_key(job_id, stage, attempt), job_id, stage, attempt, event_type,
+         input_hash, output_ref, elapsed_ms, now, now),
+    )
+
+
+def _has_success(conn: sqlite3.Connection, job_id: str, stage: str, attempt: int) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM job_stage_event WHERE job_id=? AND stage=? AND attempt=? "
+        "AND event_type='success' LIMIT 1", (job_id, stage, attempt),
+    ).fetchone()
+    return row is not None
+
+
+def _pending_stage(conn: sqlite3.Connection, job_id: str) -> tuple[str, int] | None:
+    """Latest `enter` without `success` => crashed mid-stage."""
+    rows = conn.execute(
+        "SELECT stage,attempt,event_type FROM job_stage_event WHERE job_id=? "
+        "ORDER BY occurred_at_ms,idem_key", (job_id,),
+    ).fetchall()
+    pending: dict[tuple[str, int], set[str]] = {}
+    for r in rows:
+        pending.setdefault((r["stage"], r["attempt"]), set()).add(r["event_type"])
+    for (stage, attempt), kinds in sorted(pending.items(), key=lambda x: (x[0][1], x[0][0])):
+        if "enter" in kinds and "success" not in kinds and "fail" not in kinds:
+            return stage, attempt
+    return None
+
+
+def gate_and_review(ctx: JobContext, script: Script) -> dict:
+    """Two SERIAL hard checkpoints between SCRIPTED and TTS_DONE."""
+    g = gate_check(ctx.spec, ctx.ports)          # 1. bench_gate
+    clip = {"text": script.text, "product_id": script.product_id,
+            "product_numbers": list(script.product_numbers)}
+    r = compliance_check(clip, ctx.registry["lexicon"], ctx.registry,
+                         ctx.clock.now_ms)        # 2. compliance_check
+    if not r.passed:
+        raise ComplianceRejected(f"{r.matched_rule}: clip {script.clip_id} rejected before TTS")
+    ctx.artifacts[script.clip_id]["gate"] = {
+        "mode": g.mode, "passed": g.passed, "reason": g.reason,
+    }
+    return r.review
+
+
+def _persist_output(ctx: JobContext, job_id: str, script: Script) -> None:
+    payload = {"script": script.to_dict(), "artifacts": ctx.artifacts[script.clip_id]}
+    ctx.conn.execute(
+        "UPDATE content_job SET output_ref=?, updated_at_ms=? WHERE job_id=?",
+        (_canon(payload), wall_ms(), job_id),
+    )
+
+
+def _execute(ctx: JobContext, job_id: str, stage: str, script: Script) -> dict:
+    art = ctx.artifacts.setdefault(script.clip_id, {})
+    if stage == "DRAFT":
+        return {"stage": stage}
+    if stage == "SCRIPTED":
+        return {"stage": stage, "script": script.to_dict()}
+    if stage == "TTS_DONE":
+        review = gate_and_review(ctx, script)   # never skippable, never after TTS
+        art["review"] = review
+        audio = ctx.ports.tts.synthesize(script, str(ctx.clips_dir))
+        art["audio"] = asdict(audio)
+        ctx.step_log.append("render")
+        return {"stage": stage, "review": review}
+    if stage == "RENDERED":
+        from shared_core.provider_ports import AudioArtifact
+        audio = AudioArtifact(**art["audio"])
+        video = ctx.ports.render.render(script, audio, ctx.spec, str(ctx.clips_dir))
+        art["video"] = asdict(video)
+        return {"stage": stage}
+    if stage == "NORMALIZED":
+        from shared_core.provider_ports import VideoArtifact
+        video = VideoArtifact(**art["video"])
+        media = ctx.ports.normalizer.transcode(video, ctx.spec, str(ctx.clips_dir))
+        art["media"] = asdict(media)
+        ctx.step_log.append("transcode")
+        return {"stage": stage, "media_sha256": media.sha256}
+    if stage in BUNDLE_STAGES:
+        # Idempotent: publish() builds the bundle once before any of these
+        # stages run. This branch is a defensive fallback for replay/re-entry.
+        _ensure_bundle(ctx)
+        return {"stage": stage, "bundle_version": ctx.bundle_result.version}
+    raise ValueError(f"unknown stage: {stage}")
+
+
+def run_stage(ctx: JobContext, job_id: str, stage: str, attempt: int = 1) -> dict:
+    row = ctx.conn.execute("SELECT * FROM content_job WHERE job_id=?", (job_id,)).fetchone()
+    if row is None:
+        raise KeyError(f"job not found: {job_id}")
+    if row["state"] == "FAILED":
+        return {"ok": False, "reason": "terminal FAILED", "replay": True}
+    script = ctx.scripts.get(row["clip_id"])
+    if script is None:
+        ref = json.loads(row["output_ref"] or "{}")
+        script = _script_from_dict(ref["script"])
+        ctx.scripts[row["clip_id"]] = script
+        ctx.artifacts[row["clip_id"]] = ref.get("artifacts", {})
+    ih = compute_input_hash(script, stage)
+    status, first = check_and_register(
+        ctx.conn, stage_key(job_id, stage, attempt, "enter"), "JOB",
+        {"job_id": job_id, "stage": stage, "attempt": attempt},
+    )
+    if status == "replay":
+        return {"ok": True, "replay": True, "decision": first, "stage": stage}
+
+    started = mono_ns()
+    write_stage_event(ctx.conn, job_id, stage, attempt, "enter", ih)
+    try:
+        out = _execute(ctx, job_id, stage, script)
+    except ComplianceRejected as exc:
+        write_stage_event(ctx.conn, job_id, stage, attempt, "fail", ih, str(exc))
+        ctx.conn.execute(
+            "UPDATE content_job SET state='FAILED', stage='FAILED', attempts=?, "
+            "last_event_ms=?, updated_at_ms=? WHERE job_id=?",
+            (min(2, attempt), wall_ms(), wall_ms(), job_id),
+        )
+        return {"ok": False, "reason": str(exc), "stage": stage, "compliance": True}
+    except Exception as exc:
+        write_stage_event(ctx.conn, job_id, stage, attempt, "fail", ih, str(exc))
+        if attempt >= 2:
+            ctx.conn.execute("UPDATE content_job SET state='FAILED', stage='FAILED', "
+                             "attempts=2, updated_at_ms=? WHERE job_id=?", (wall_ms(), job_id))
+        else:
+            ctx.conn.execute("UPDATE content_job SET attempts=?, updated_at_ms=? WHERE job_id=?",
+                             (attempt, wall_ms(), job_id))
+        return {"ok": False, "reason": str(exc), "stage": stage}
+    elapsed = mono_delta_ms(started)
+    write_stage_event(ctx.conn, job_id, stage, attempt, "success", ih,
+                      _canon(out), elapsed)
+    _persist_output(ctx, job_id, script)
+    ctx.conn.execute(
+        "UPDATE content_job SET stage=?, state=?, input_hash=?, last_event_ms=?, "
+        "updated_at_ms=? WHERE job_id=?",
+        (stage, "PUBLISHED" if stage == "PUBLISHED" else "RUNNING", ih,
+         wall_ms(), wall_ms(), job_id),
+    )
+    return {"ok": True, "replay": False, "stage": stage, "output": out}
+
+
+def _ensure_bundle(ctx: JobContext) -> bundle_builder.BundleResult:
+    if ctx.bundle_result is not None:
+        return ctx.bundle_result
+    records: list[bundle_builder.JobRecord] = []
+    for clip_id, art in sorted(ctx.artifacts.items()):
+        if "media" not in art or "review" not in art:
+            continue
+        script = ctx.scripts[clip_id]
+        records.append(bundle_builder.JobRecord(
+            clip_id, script, _media_from_dict(art["media"]), art["review"]))
+    if not records:
+        raise RuntimeError("no normalized clips available for bundle build")
+    ctx.bundle_result = bundle_builder.build(
+        records, ctx.registry, ctx.ports, ctx.spec, str(ctx.bundles_dir),
+        ctx.batch_id, ctx.clock.now_ms, ctx.provider_mode,
+    )
+    ctx.step_log.append("label")
+    ctx.step_log.append("verify_label")
+    ctx.step_log.append("checksums")
+    ctx.step_log.append("pack")
+    return ctx.bundle_result
+
+
+def _persist_contracts(ctx: JobContext, ok_jobs: list[str]) -> None:
+    assert ctx.bundle_result is not None
+    now = wall_ms()
+    for c in ctx.bundle_result.contracts:
+        sem, media = c["semantic"], c["media"]
+        ctx.conn.execute(
+            "INSERT OR IGNORE INTO content_contract"
+            "(contract_id,clip_id,schema_version,spec_profile,semantic_intent,semantic_role,"
+            " semantic_topic,bundle_version,ref_versions_json,media_sha256,media_fps,seam_ms,"
+            " produced_by,transcript_speech,transcript_product,compliance_review,review_mark,"
+            " implicit_label_json,ai_label_required,license_id,created_at_ms,updated_at_ms)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (c["contract_id"], sem["clip_id"], c["schema_version"], c["spec_profile"],
+             sem["intent"], sem["role"], sem["topic"], c["bundle_version"],
+             _canon(c["ref_versions_json"]), media["sha256"], media["fps"],
+             sem["in_seam_ms"], c["produced_by"], sem["transcript"]["speech"],
+             sem["transcript"]["product"], "pass", _canon(c["compliance"]["review"]),
+             _canon(media["implicit_label"]), 1, c["license"]["license_id"], now, now),
+        )
+        ctx.conn.execute(
+            "INSERT INTO qc_review"
+            "(review_id,clip_id,job_id,contract_id,spec_profile,checks_json,result,"
+            " implicit_label_checked,reviewer,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (_digest(c["contract_id"], "qc"), sem["clip_id"], None, c["contract_id"],
+             c["spec_profile"], _canon({"label": True, "media_sha256": True}),
+             "pass", 1, "auto", now, now),
+        )
+        ctx.conn.execute(
+            "INSERT OR IGNORE INTO clip_hash_archive"
+            "(clip_id,media_sha256,contract_id,bundle_version,created_at_ms) VALUES(?,?,?,?,?)",
+            (sem["clip_id"], media["sha256"], c["contract_id"], c["bundle_version"], now),
+        )
+    for job_id in ok_jobs:
+        cost_id = "cost-" + _digest(job_id, ctx.batch_id)[:32]
+        ctx.conn.execute(
+            "INSERT OR IGNORE INTO cost_ledger"
+            "(cost_id,batch_id,job_id,kind,amount_micros,currency,provider_mode,budget_tag,"
+            " detail_json,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (cost_id, ctx.batch_id, job_id, "ffmpeg", 0, "CNY", ctx.provider_mode,
+             "dry_run_zero_external_cost", _canon({"stage": "normalize"}), now, now),
+        )
+
+
+def _bundle_attempt(ctx: JobContext, job_id: str, stage: str, resume: bool) -> int:
+    """On resume, a crashed bundle stage (enter without success/fail) must be
+    retried with the NEXT attempt: reusing attempt=1 would hit the same idem
+    key, short-circuit as a no-op replay, and leave the stage incomplete.
+    """
+    if not resume:
+        return 1
+    pending = _pending_stage(ctx.conn, job_id)
+    if pending and pending[0] == stage and pending[1] < 2:
+        return pending[1] + 1
+    return 1
+
+
+def publish(ctx: JobContext, resume: bool = False) -> dict:
+    """COMPOSED -> QC_PASSED -> PUBLISHED at batch level, events per job.
+
+    The bundle is a BATCH-level artifact: build it once, after every ok clip
+    has reached NORMALIZED, so it contains the full clip set. T-13 holds:
+    label is the last write_media, checksums/pack are read-only, activate is
+    a single fs_pointer swap.
+    """
+    ok_jobs = []
+    for j in ctx.job_ids:
+        row = ctx.conn.execute("SELECT state,clip_id FROM content_job WHERE job_id=?", (j,)).fetchone()
+        if row["state"] == "FAILED" or "media" not in ctx.artifacts.get(row["clip_id"], {}):
+            continue
+        ok_jobs.append(j)
+    if not ok_jobs:
+        ctx.conn.execute("UPDATE content_batch SET state='FAILED', updated_at_ms=? WHERE batch_id=?",
+                         (wall_ms(), ctx.batch_id))
+        return {"batch_id": ctx.batch_id, "published": 0, "state": "FAILED"}
+
+    bundle = _ensure_bundle(ctx)
+    for j in ok_jobs:
+        r = run_stage(ctx, j, "COMPOSED", _bundle_attempt(ctx, j, "COMPOSED", resume))
+        if not r.get("ok") and not r.get("replay"):
+            raise RuntimeError(f"COMPOSED failed for {j}: {r.get('reason')}")
+    vr = bundle_builder.verify_bundle_dir(bundle.path)
+    if not vr.ok:
+        raise RuntimeError(f"bundle verify failed, whole bundle rejected: {vr.reason}")
+    for j in ok_jobs:
+        run_stage(ctx, j, "QC_PASSED", _bundle_attempt(ctx, j, "QC_PASSED", resume))
+    active = bundle_builder.activate(ctx.conn, bundle, str(ctx.bundles_dir),
+                                     ctx.clock.now_ms)
+    ctx.step_log.append("activate")
+    for j in ok_jobs:
+        run_stage(ctx, j, "PUBLISHED", _bundle_attempt(ctx, j, "PUBLISHED", resume))
+    _persist_contracts(ctx, ok_jobs)
+    ctx.conn.execute(
+        "UPDATE content_batch SET state='PUBLISHED', clip_count=?, updated_at_ms=? WHERE batch_id=?",
+        (len(bundle.contracts), wall_ms(), ctx.batch_id),
+    )
+    return {
+        "batch_id": ctx.batch_id,
+        "published": len(bundle.contracts),
+        "failed_clips": bundle.failed_clips,
+        "bundle_version": bundle.version,
+        "content_sha256": bundle.content_sha256,
+        "active": active["bundle_version"],
+        "step_log": ctx.step_log,
+    }
+
+
+def run_batch(ctx: JobContext, resume: bool = False) -> dict:
+    """Runs the 5 per-job production stages, then publishes the batch-level
+    bundle. `resume=True` re-runs crashed stages with the next attempt;
+    completed stages short-circuit via the same idem key (no duplicate work,
+    no duplicate cost).
+    """
+    for job_id in ctx.job_ids:
+        pending = _pending_stage(ctx.conn, job_id) if resume else None
+        for stage in PRE_STAGES:
+            attempt = 1
+            if pending and pending[0] == stage and pending[1] < 2:
+                attempt = pending[1] + 1
+            r = run_stage(ctx, job_id, stage, attempt)
+            if not r.get("ok") and not r.get("replay"):
+                break
+    return publish(ctx, resume=resume)
+
+
+def resume(ctx: JobContext) -> dict:
+    return run_batch(ctx, resume=True)
+
+
+def dispatch_batch(conn: sqlite3.Connection, registry: dict, ports: Ports,
+                   spec: Spec, bundles_dir: str | Path,
+                   batch_id: str | None = None, trigger_source: str = "manual",
+                   count: int | None = None, clock: FakeClock | None = None,
+                   policy: dict | None = None) -> JobContext:
+    """Single entry point for BOTH APScheduler and manual POST /api/batch."""
+    from infra.idem import make_key
+    clock = clock or FakeClock()
+    size = int(count or policy_get("batch_size", 20, policy))
+    floor = clock.window_floor_ms(int(policy_get("production_window_hours", 6, policy)))
+    bid = batch_id or make_key("BND", trigger_source, str(floor),
+                               registry["versions"]["ref_data_registry"], "default")
+    row = conn.execute("SELECT job_ids_json FROM content_batch WHERE batch_id=?", (bid,)).fetchone()
+    if row is not None:
+        ctx = _context(conn, registry, ports, spec, bundles_dir, bid, clock, trigger_source)
+        ctx.job_ids = json.loads(row["job_ids_json"])
+        return ctx
+
+    assert_capacity(registry, int(policy_get("daily_target", 200, policy)),
+                    float(policy_get("capacity_headroom_min", 3.0, policy)))
+    offset = conn.execute("SELECT COUNT(*) AS n FROM content_job").fetchone()["n"]
+    staging = Path(bundles_dir) / f".staging-{bid.replace('-', '')[:12]}" / "clips"
+    scripts = expand(registry, size, offset, str(staging))
+    job_ids = [f"job-{bid.replace('-', '')[:12]}-{i:04d}" for i in range(size)]
+    now = wall_ms()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            "INSERT INTO content_batch"
+            "(batch_id,trigger_source,spec_profile,state,clip_count,job_ids_json,"
+            " consecutive_failures,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?,?,?,?)",
+            (bid, trigger_source, spec.profile, "RUNNING", size, json.dumps(job_ids), 0, now, now),
+        )
+        for s, jid in zip(scripts, job_ids, strict=True):
+            ref = _canon({"script": s.to_dict(), "artifacts": {}})
+            conn.execute(
+                "INSERT INTO content_job"
+                "(job_id,batch_id,clip_id,stage,attempts,state,input_hash,output_ref,"
+                " last_event_ms,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (jid, bid, s.clip_id, "DRAFT", 0, "RUNNING",
+                 compute_input_hash(s, "DRAFT"), ref, now, now, now),
+            )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+    ctx = _context(conn, registry, ports, spec, bundles_dir, bid, clock, trigger_source)
+    ctx.job_ids = job_ids
+    for s in scripts:
+        ctx.scripts[s.clip_id] = s
+        ctx.artifacts[s.clip_id] = {}
+    return ctx
+
+
+def dispatch_custom(conn: sqlite3.Connection, registry: dict, ports: Ports,
+                    spec: Spec, bundles_dir: str | Path, scripts: list[Script],
+                    batch_id: str, trigger_source: str = "manual",
+                    clock: FakeClock | None = None,
+                    policy: dict | None = None) -> JobContext:
+    """Start a batch from operator/model-provided Scripts.
+
+    Mirror of dispatch_batch but with an explicit script list instead of a
+    matrix expansion. Everything downstream (stages, bundle, label, activate)
+    is identical, so generation inherits all V2 guarantees. The batch_id is
+    caller-derived (hash of inputs) => replay-safe idempotency.
+    """
+    if not scripts:
+        raise ValueError("no scripts supplied to generation batch")
+    clock = clock or FakeClock()
+    row = conn.execute("SELECT job_ids_json FROM content_batch WHERE batch_id=?",
+                       (batch_id,)).fetchone()
+    if row is not None:
+        ctx = _context(conn, registry, ports, spec, bundles_dir, batch_id,
+                       clock, trigger_source)
+        ctx.job_ids = json.loads(row["job_ids_json"])
+        return ctx
+    job_ids = [f"job-gen-{batch_id.replace('-', '')[:10]}-{i:04d}"
+               for i in range(len(scripts))]
+    now = wall_ms()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            "INSERT INTO content_batch"
+            "(batch_id,trigger_source,spec_profile,state,clip_count,job_ids_json,"
+            " consecutive_failures,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?,?,?,?)",
+            (batch_id, trigger_source, spec.profile, "RUNNING", len(scripts),
+             json.dumps(job_ids), 0, now, now),
+        )
+        for s, jid in zip(scripts, job_ids, strict=True):
+            ref = _canon({"script": s.to_dict(), "artifacts": {}})
+            conn.execute(
+                "INSERT INTO content_job"
+                "(job_id,batch_id,clip_id,stage,attempts,state,input_hash,output_ref,"
+                " last_event_ms,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (jid, batch_id, s.clip_id, "DRAFT", 0, "RUNNING",
+                 compute_input_hash(s, "DRAFT"), ref, now, now, now),
+            )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    ctx = _context(conn, registry, ports, spec, bundles_dir, batch_id,
+                   clock, trigger_source)
+    ctx.job_ids = job_ids
+    for s in scripts:
+        ctx.scripts[s.clip_id] = s
+        ctx.artifacts[s.clip_id] = {}
+    return ctx
+
+
+def _context(conn, registry, ports, spec, bundles_dir, bid, clock,
+             trigger_source) -> JobContext:
+    return JobContext(
+        conn=conn, registry=registry, ports=ports, spec=spec, batch_id=bid,
+        bundles_dir=Path(bundles_dir), clock=clock, trigger_source=trigger_source,
+        provider_mode=str(policy_get("provider_mode", "dry_run")),
+    )
+
+
+def load_context(conn, registry, ports, spec, bundles_dir, batch_id,
+                 clock: FakeClock | None = None) -> JobContext:
+    """Rebuild a JobContext from SQLite after a process restart."""
+    row = conn.execute("SELECT * FROM content_batch WHERE batch_id=?", (batch_id,)).fetchone()
+    if row is None:
+        raise KeyError(f"batch not found: {batch_id}")
+    ctx = _context(conn, registry, ports, spec, bundles_dir, batch_id,
+                   clock or FakeClock(), row["trigger_source"])
+    ctx.job_ids = json.loads(row["job_ids_json"])
+    for jid in ctx.job_ids:
+        j = conn.execute("SELECT * FROM content_job WHERE job_id=?", (jid,)).fetchone()
+        ref = json.loads(j["output_ref"] or "{}")
+        if "script" not in ref:
+            continue
+        s = _script_from_dict(ref["script"])
+        ctx.scripts[j["clip_id"]] = s
+        ctx.artifacts[j["clip_id"]] = ref.get("artifacts", {})
+        # Short-circuit stages that already have a success event.
+    return ctx

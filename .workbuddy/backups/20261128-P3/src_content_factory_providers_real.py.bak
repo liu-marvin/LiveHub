@@ -1,0 +1,61 @@
+"""REAL provider skeletons.
+
+Intentionally NOT assembled this round (no GPU/torch/ExifTool/gtkit/verify CLI
+on this host). Every call fails loudly with ProviderUnavailable so an
+unavailable provider can never be mistaken for a passed check.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from shared_core.provider_ports import (
+    AudioArtifact,
+    GateResult,
+    LabeledMedia,
+    LabelPayload,
+    MediaArtifact,
+    ProviderUnavailable,
+    Script,
+    VideoArtifact,
+)
+from shared_core.unified_spec import Spec
+
+_REASON = "real provider not assembled in DRY-RUN MVP (V14/V5/V10/V11 pending GPU host)"
+
+
+@dataclass(frozen=True)
+class RealTTS:
+    def synthesize(self, script: Script, out_dir: str) -> AudioArtifact:
+        raise ProviderUnavailable(f"Ming-TTS: {_REASON}")
+
+
+@dataclass(frozen=True)
+class RealRender:
+    def render(self, script: Script, audio: AudioArtifact, spec: Spec,
+               out_dir: str) -> VideoArtifact:
+        raise ProviderUnavailable(f"FlashHead: {_REASON}")
+
+
+@dataclass(frozen=True)
+class RealNormalizer:
+    def transcode(self, src: VideoArtifact, spec: Spec, out_dir: str) -> MediaArtifact:
+        raise ProviderUnavailable(f"720x1280 normalizer: {_REASON}")
+
+
+@dataclass(frozen=True)
+class RealLabelWriter:
+    def write(self, media: MediaArtifact, payload: LabelPayload,
+              out_dir: str) -> LabeledMedia:
+        raise ProviderUnavailable(f"ExifTool XMP uuid box / gtkit-aigc audio tag: {_REASON}")
+
+
+@dataclass(frozen=True)
+class RealLabelReader:
+    def read(self, labeled: LabeledMedia) -> LabelPayload:
+        raise ProviderUnavailable(f"dsh-ai-label-verify / aigc-tag-tool: {_REASON}")
+
+
+@dataclass(frozen=True)
+class RealGate:
+    def bench(self, spec: Spec) -> GateResult:
+        raise ProviderUnavailable(f"720 real-spec bench: {_REASON}")

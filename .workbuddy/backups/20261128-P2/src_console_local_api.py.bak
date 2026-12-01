@@ -1,0 +1,339 @@
+"""Shell-local read-only operation surface (NO A/B module imports).
+
+* ``/api/audit``  -> B library ``audit_event`` (@LIB ALL: one copy exists in B).
+  Time truth is the AUTOINCREMENT ``audit_id``; the columns ``occurred_at`` /
+  ``created_at`` (NO ``_ms`` suffix) are display-only / auxiliary filters and
+  are NEVER used for ordering.
+* ``/api/alerts`` -> M library ``alert_event`` ONLY (@LIB M: B has neither this
+  table nor its append-only triggers).
+* ``/api/debug/*``-> shell-only snapshot; redacted; DRY_RUN/GRAY only, LIVE 404.
+
+Connections are TRUE read-only: ``sqlite3.connect("file:<abs>?mode=ro", uri=True)``
+plus ``PRAGMA query_only=ON``.  The shared DB connection helper is deliberately
+NOT used: it unconditionally executes ``PRAGMA journal_mode=WAL`` (a WRITE),
+mkdir's parent dirs and can create an empty DB file - all real side effects a
+console read face must not have.  A missing DB file makes ``mode=ro``
+raise ``sqlite3.OperationalError``; every handler converts that into a 503
+envelope, never a bare 500.  No migrate, no ``assert_schema``, no table writes.
+
+Paths come from policy ``db_path_b`` / ``db_path_m``, resolved against the repo
+root (same repo-root base as the migration script), NEVER from any connect()
+default (which always points at the A library).  All SQL is parameterised: only constant
+clause fragments are composed, user values are always bound with ``?``.
+"""
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from shared_core.policy_config import get as policy_get
+from shared_core.policy_config import server_snapshot
+
+from .envelope import envelope_payload
+from .routes import (
+    ALERTS_PATH,
+    AUDIT_PATH,
+    DEBUG_ACTIVE_BUNDLE_PATH,
+    DEBUG_RATELIMIT_PATH,
+)
+
+DEFAULT_LIMIT = 50
+MAX_LIMIT = 200
+_DB_PATH_B = "data/broadcast_director_b.db"
+_DB_PATH_M = "data/monitor_m.db"
+
+# Explicit column lists = a redaction allowlist.
+# audit_event: occurred_at / created_at carry NO _ms suffix (the *_ms columns
+# below are distinct, independent audit timestamps defined in 001_init.sql).
+# alert_event.detail_json is deliberately NOT selected (DRY-RUN alerts silent).
+_AUDIT_COLUMNS = (
+    "audit_id, event_id, event_type, action, actor, actor_role, actor_source, "
+    "subject_type, subject_id, target_clip_id, bundle_version, result, reason, "
+    "matched_rule, request_ts_ms, effective_ts_ms, latency_ms, elapsed_ms, "
+    "policy_version, trace_id, room_id, before_json, after_json, occurred_at, "
+    "created_at, env, action_kind"
+)
+_ALERT_COLUMNS = (
+    "alert_id, event_type, severity, channel, room_id, trace_id, delivered, "
+    "occurred_at, created_at"
+)
+
+
+@dataclass(frozen=True)
+class LocalResult:
+    status_code: int
+    payload: dict
+
+
+def _readonly_conn(path_value: str | Path, default: str) -> sqlite3.Connection:
+    """TRUE read-only connection. Missing file -> sqlite3.OperationalError.
+
+    No WAL PRAGMA, no mkdir, no file creation, no migration side effects.
+    """
+    root = Path(__file__).resolve().parents[2]
+    p = Path(str(path_value or default))
+    p = p if p.is_absolute() else root / p
+    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
+    return conn
+
+
+def _server_env() -> str:
+    """Server-written env; never trusts a client value (always DRY_RUN here)."""
+    try:
+        return str(server_snapshot().get("env", "DRY_RUN"))
+    except (OSError, ValueError):
+        return "DRY_RUN"
+
+
+def _parse_common(query: dict[str, str], trace_id: str) -> tuple[int, int | None] | LocalResult:
+    try:
+        limit = int(query.get("limit", str(DEFAULT_LIMIT)))
+    except (TypeError, ValueError):
+        return LocalResult(422, envelope_payload(422, "limit must be an integer", None, trace_id))
+    limit = max(1, min(MAX_LIMIT, limit))
+    cursor: int | None = None
+    if query.get("cursor") not in (None, ""):
+        try:
+            cursor = int(query["cursor"])
+        except (TypeError, ValueError):
+            return LocalResult(422, envelope_payload(422, "cursor must be an integer", None, trace_id))
+    return limit, cursor
+
+
+def _rows(conn: sqlite3.Connection, sql: str, args: tuple[Any, ...]) -> list[dict]:
+    return [dict(row) for row in conn.execute(sql, args).fetchall()]
+
+
+def _audit(query: dict[str, str], policy: dict | None, trace_id: str) -> LocalResult:
+    parsed = _parse_common(query, trace_id)
+    if isinstance(parsed, LocalResult):
+        return parsed
+    limit, cursor = parsed
+
+    # Only constant clause fragments are composed; every user value is bound.
+    clauses: list[str] = []
+    args: list[Any] = []
+    if cursor is not None:
+        clauses.append("audit_id > ?")
+        args.append(cursor)
+    if query.get("env"):
+        clauses.append("env = ?")
+        args.append(query["env"])
+    if query.get("event_type"):
+        clauses.append("event_type = ?")
+        args.append(query["event_type"])
+    if query.get("since") not in (None, ""):
+        try:
+            since = int(query["since"])
+        except (TypeError, ValueError):
+            return LocalResult(422, envelope_payload(422, "since must be an integer", None, trace_id))
+        # occurred_at is an AUXILIARY FILTER only; it never becomes a sort key.
+        clauses.append("occurred_at >= ?")
+        args.append(since)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+
+    path_b = policy_get("db_path_b", _DB_PATH_B, policy)
+    try:
+        conn = _readonly_conn(path_b, _DB_PATH_B)
+    except (sqlite3.Error, OSError) as exc:
+        return LocalResult(503, envelope_payload(503, f"audit DB unavailable: {exc}", None, trace_id))
+    try:
+        # ORDER BY audit_id: the AUTOINCREMENT id is the ONLY time truth.
+        # occurred_at is returned for display / auxiliary filter, never sorted.
+        rows = _rows(
+            conn,
+            f"SELECT {_AUDIT_COLUMNS} FROM audit_event{where} ORDER BY audit_id ASC LIMIT ?",
+            tuple(args) + (limit + 1,),
+        )
+        total_row = conn.execute(
+            f"SELECT COUNT(*) AS n FROM audit_event{where}", tuple(args)
+        ).fetchone()
+        total = int(total_row["n"]) if total_row else 0
+    except sqlite3.Error as exc:
+        return LocalResult(503, envelope_payload(503, f"audit query failed: {exc}", None, trace_id))
+    finally:
+        conn.close()
+
+    has_more = len(rows) > limit
+    items = rows[:limit]
+    next_cursor = items[-1]["audit_id"] if has_more and items else None
+    data = {
+        "items": items,
+        "next_cursor": next_cursor,
+        "total": total,
+        "order_by": "audit_id ASC",
+        "note": "occurred_at is display-only / auxiliary filter; audit_id is the time truth",
+        "env": _server_env(),
+    }
+    return LocalResult(200, envelope_payload(0, "ok", data, trace_id))
+
+
+def _alerts(query: dict[str, str], policy: dict | None, trace_id: str) -> LocalResult:
+    parsed = _parse_common(query, trace_id)
+    if isinstance(parsed, LocalResult):
+        return parsed
+    limit, cursor = parsed
+
+    clauses: list[str] = []
+    args: list[Any] = []
+    if cursor is not None:
+        clauses.append("alert_id > ?")
+        args.append(cursor)
+    if query.get("since") not in (None, ""):
+        try:
+            since = int(query["since"])
+        except (TypeError, ValueError):
+            return LocalResult(422, envelope_payload(422, "since must be an integer", None, trace_id))
+        clauses.append("occurred_at >= ?")
+        args.append(since)
+    if query.get("severity"):
+        clauses.append("severity = ?")
+        args.append(query["severity"])
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+
+    # M library ONLY: alert_event does not exist in B (@LIB M).
+    path_m = policy_get("db_path_m", _DB_PATH_M, policy)
+    try:
+        conn = _readonly_conn(path_m, _DB_PATH_M)
+    except (sqlite3.Error, OSError) as exc:
+        return LocalResult(503, envelope_payload(503, f"alerts DB unavailable: {exc}", None, trace_id))
+    try:
+        rows = _rows(
+            conn,
+            f"SELECT {_ALERT_COLUMNS} FROM alert_event{where} ORDER BY alert_id ASC LIMIT ?",
+            tuple(args) + (limit + 1,),
+        )
+        total_row = conn.execute(
+            f"SELECT COUNT(*) AS n FROM alert_event{where}", tuple(args)
+        ).fetchone()
+        total = int(total_row["n"]) if total_row else 0
+    except sqlite3.Error as exc:
+        return LocalResult(503, envelope_payload(503, f"alerts query failed: {exc}", None, trace_id))
+    finally:
+        conn.close()
+
+    has_more = len(rows) > limit
+    items = rows[:limit]
+    next_cursor = items[-1]["alert_id"] if has_more and items else None
+    data = {
+        "items": items,
+        "next_cursor": next_cursor,
+        "total": total,
+        "delivery": "DRY-RUN: alerts are silent, never delivered; detail_json withheld",
+        "env": _server_env(),
+    }
+    return LocalResult(200, envelope_payload(0, "ok", data, trace_id))
+
+
+def _debug_active_bundle(policy: dict | None, trace_id: str) -> LocalResult:
+    """Read-only, redacted snapshot: no sha256 / fs_path / secret is exposed.
+
+    B library unavailability is a FAILURE (503), never a code=0 "degraded ok".
+    """
+    data: dict[str, Any] = {
+        "env": _server_env(),
+        "provider_mode": "<redacted>",
+        "active_bundle": None,
+        "projection_dirty": None,
+        "source": "console-shell",
+        "available": False,
+    }
+    path_b = policy_get("db_path_b", _DB_PATH_B, policy)
+    try:
+        conn = _readonly_conn(path_b, _DB_PATH_B)
+    except (sqlite3.Error, OSError) as exc:
+        data["note"] = f"B library not ready; no snapshot: {exc}"
+        return LocalResult(
+            503, envelope_payload(503, "B library not ready; no snapshot", data, trace_id)
+        )
+    try:
+        row = conn.execute(
+            "SELECT bundle_version, projection_dirty, state FROM bundle_version "
+            "WHERE state='active' LIMIT 1"
+        ).fetchone()
+    except (sqlite3.Error, OSError) as exc:
+        data["note"] = f"snapshot query failed: {exc}"
+        return LocalResult(
+            503, envelope_payload(503, "B library not ready; no snapshot", data, trace_id)
+        )
+    finally:
+        conn.close()
+    if row is not None:
+        data["active_bundle"] = row["bundle_version"]
+        data["projection_dirty"] = int(row["projection_dirty"])
+    data["available"] = True
+    return LocalResult(200, envelope_payload(0, "ok", data, trace_id))
+
+
+def _debug_ratelimit(trace_id: str) -> LocalResult:
+    """Observation-only: this endpoint depends on NO external service and
+    reports the DESIGN FACT that the shell-side limiter is not wired (D-B6),
+    not a runtime degradation. Explicit `available: False` / `wired: False` /
+    `enforced: False` plus the message make a "limiter active" misreading
+    impossible; no secret is exposed.
+    """
+    data = {
+        "env": _server_env(),
+        "provider_mode": "<redacted>",
+        "upstream_urls": "<redacted>",
+        "available": False,
+        "ratelimit": {
+            "available": False,
+            "wired": False,
+            "enforced": False,
+            "note": "shell-side limiter NOT wired this round (D-B6); no rate limiting in effect",
+        },
+    }
+    return LocalResult(
+        200, envelope_payload(0, "ok (observation only: limiter NOT enforced)", data, trace_id)
+    )
+
+
+def handle_local(
+    path: str,
+    query: dict[str, str],
+    *,
+    policy: dict | None,
+    trace_id: str,
+) -> LocalResult | None:
+    """Return None when no local handler exists (shell then answers 404)."""
+    if path == AUDIT_PATH or path.startswith(AUDIT_PATH + "/"):
+        return _audit(query, policy, trace_id)
+    if path == ALERTS_PATH or path.startswith(ALERTS_PATH + "/"):
+        return _alerts(query, policy, trace_id)
+    if path in (DEBUG_ACTIVE_BUNDLE_PATH, DEBUG_RATELIMIT_PATH):
+        if _server_env() == "LIVE":
+            return LocalResult(
+                404, envelope_payload(404, "debug endpoints disabled in LIVE", None, trace_id)
+            )
+        if path == DEBUG_ACTIVE_BUNDLE_PATH:
+            return _debug_active_bundle(policy, trace_id)
+        return _debug_ratelimit(trace_id)
+    return None
+
+
+def probe_local_db(policy: dict | None = None) -> dict[str, bool]:
+    """Readiness: TRUE read-only connections only, NEVER probes A/B HTTP.
+
+    A missing DB file makes ``mode=ro`` raise sqlite3.OperationalError, which is
+    registered as False here so /ready answers a 503 envelope (never a 500).
+    """
+    out: dict[str, bool] = {}
+    for label, key, default in (
+        ("audit_db_b", "db_path_b", _DB_PATH_B),
+        ("alert_db_m", "db_path_m", _DB_PATH_M),
+    ):
+        try:
+            conn = _readonly_conn(policy_get(key, default, policy), default)
+            try:
+                conn.execute("SELECT 1").fetchone()
+            finally:
+                conn.close()
+            out[label] = True
+        except (sqlite3.Error, OSError):
+            out[label] = False
+    return out

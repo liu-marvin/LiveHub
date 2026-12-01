@@ -1,0 +1,4 @@
+-r base.txt
+APScheduler==3.11.3
+# obsws-python is intentionally NOT installed this round: it only serves the
+# B-side OBS client, which is not implemented in the content-factory MVP.

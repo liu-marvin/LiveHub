@@ -1,0 +1,7 @@
+-r base.txt
+-r web.txt
+-r worker.txt
+pytest==9.2.0
+httpx==0.29.0
+ruff==0.17.6
+# mypy / pip-licenses are optional tooling, NOT a CI gate this round.

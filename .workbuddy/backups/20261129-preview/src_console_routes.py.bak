@@ -1,0 +1,121 @@
+"""Console shell ``/api`` routing table - the SINGLE source of truth.
+
+``resolve_route`` is a pure function: same ``(path, query)`` -> same ``Route``,
+no I/O, no mutation, no exception.  Rules are matched by PREFIX LENGTH
+DESCENDING (explicitly sorted on construction), never by registration order,
+so ``/api/bundle/import`` can never be swallowed by ``/api/bundle``.
+
+Target values: ``A``/``B`` = forward to that upstream, ``local`` = shell itself.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+# D-B12 suggested values, NOT an invented SLA.
+CONNECT_TIMEOUT_S = 2.0
+READ_TIMEOUT_S = 5.0
+
+# Prefixes exported so shell.py can dispatch local/preview without a second
+# routing truth source.
+AUDIT_PATH = "/api/audit"
+ALERTS_PATH = "/api/alerts"
+STATUS_PATH = "/api/status"
+DEBUG_ACTIVE_BUNDLE_PATH = "/api/debug/active-bundle"
+DEBUG_RATELIMIT_PATH = "/api/debug/ratelimit"
+PREVIEW_PREFIX = "/api/preview/"
+FALLBACK_PREFIX = "/api"
+
+Target = Literal["A", "B", "local"]
+
+
+@dataclass(frozen=True)
+class Route:
+    target: Target
+    upstream_path: str
+    timeout_s: float
+    allow_retry: bool
+
+
+@dataclass(frozen=True)
+class _Rule:
+    prefix: str
+    target: Target
+    allow_retry: bool = False
+    timeout_s: float = READ_TIMEOUT_S
+    query_split: bool = False
+    is_fallback: bool = False
+
+
+# Frozen decision order is kept verbatim here; RouteTable re-sorts by
+# -len(prefix), so registration order NEVER decides a match.
+# allow_retry is a route-level capability flag: proxy.forward retries ONLY for
+# read-only GET.  Write routes are False so a POST can never be replayed
+# (D-B12: a retry would inflate B-side REQ/BND hit_count).
+_RULES: tuple[_Rule, ...] = (
+    _Rule("/api/stream/status", "B"),                      # forced B (generation/streaming)
+    _Rule("/api/stream/play", "B"),
+    _Rule("/api/stream/stop", "B"),
+    _Rule("/api/mode", "B"),
+    _Rule("/api/bundle/import", "B"),                       # forced B (18)
+    _Rule("/api/bundle/rollback", "B"),                     # forced B (20)
+    _Rule("/api/emergency_stop", "B"),
+    _Rule(DEBUG_ACTIVE_BUNDLE_PATH, "local", allow_retry=True),
+    _Rule(DEBUG_RATELIMIT_PATH, "local", allow_retry=True),
+    _Rule("/api/baseline/", "B"),
+    _Rule(PREVIEW_PREFIX, "B", allow_retry=True),           # covered; shell -> 404
+    _Rule("/api/recover", "B"),
+    _Rule("/api/takeover", "B"),
+    _Rule("/api/event", "B"),
+    _Rule(AUDIT_PATH, "local", allow_retry=True),
+    _Rule(ALERTS_PATH, "local", allow_retry=True),
+    _Rule(STATUS_PATH, "A", allow_retry=True, query_split=True),  # ONLY query split
+    _Rule("/api/bundle", "A"),
+    _Rule("/api/generate", "A"),
+    _Rule("/api/batch", "A"),
+    _Rule(FALLBACK_PREFIX, "local", is_fallback=True),       # catch-all -> 404
+)
+
+
+class RouteTable:
+    """Immutable, prefix-length-descending view of the rule set."""
+
+    def __init__(self, rules: tuple[_Rule, ...] = _RULES) -> None:
+        # Stable sort: equal-length prefixes keep their written order.
+        self._rules = tuple(sorted(rules, key=lambda r: -len(r.prefix)))
+
+    @property
+    def rules(self) -> tuple[_Rule, ...]:
+        return self._rules
+
+    def __len__(self) -> int:
+        return len(self._rules)
+
+    def resolve(self, path: str, query: dict[str, str]) -> Route:
+        q = query or {}
+        for rule in self._rules:
+            if path == rule.prefix or path.startswith(rule.prefix):
+                target: Target = rule.target
+                if rule.query_split:
+                    # /api/status is the ONLY query-driven split: profile=B -> B,
+                    # everything else (including a missing profile) -> A.
+                    target = "B" if q.get("profile") == "B" else "A"
+                return Route(
+                    target=target,
+                    # Verbatim passthrough this round: the field is retained so a
+                    # future round can rewrite a prefix without changing callers.
+                    upstream_path=path,
+                    timeout_s=0.0 if rule.is_fallback else rule.timeout_s,
+                    allow_retry=rule.allow_retry,
+                )
+        # _RULES always contains the /api fallback, but keep a hard default so
+        # resolve_route never raises even with a custom (malformed) table.
+        return Route("local", path, 0.0, False)
+
+
+DEFAULT_ROUTE_TABLE = RouteTable()
+
+
+def resolve_route(path: str, query: dict[str, str]) -> Route:
+    """Pure-function facade over the default table; unknown paths -> fallback."""
+    return DEFAULT_ROUTE_TABLE.resolve(path, query or {})

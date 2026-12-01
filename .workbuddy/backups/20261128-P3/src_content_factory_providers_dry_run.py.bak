@@ -1,0 +1,167 @@
+"""DRY-RUN provider implementations.
+
+NOT a no-op: ffmpeg is really invoked, media bytes are really written to disk,
+the implicit label is really materialised as a sidecar file, and read-back is
+really performed. Only the uncontrollable external tools (GPU/TTS/ExifTool/
+verification CLI) are replaced by deterministic local equivalents (D-6).
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from shared_core.normalize import normalize_params
+from shared_core.provider_ports import (
+    AudioArtifact,
+    GateResult,
+    LabeledMedia,
+    LabelPayload,
+    MediaArtifact,
+    Script,
+    VideoArtifact,
+)
+from shared_core.unified_spec import Spec
+
+FFMPEG = "ffmpeg"
+FFPROBE = "ffprobe"
+
+
+def sha256_file(path: str | Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _run(argv: list[str]) -> None:
+    proc = subprocess.run([FFMPEG, *argv], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed: {proc.stderr.strip()[:400]}")
+
+
+def _probe(path: str | Path) -> dict:
+    out = subprocess.check_output([
+        FFPROBE, "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=codec_name,r_frame_rate,nb_frames,duration,pix_fmt",
+        "-show_entries", "format=duration", "-of", "json", str(path),
+    ], text=True)
+    return json.loads(out)
+
+
+def _fps(value: str) -> int:
+    if "/" in value:
+        a, b = value.split("/", 1)
+        return int(round(float(a) / float(b)))
+    return int(round(float(value)))
+
+
+@dataclass(frozen=True)
+class DryRunTTS:
+    def synthesize(self, script: Script, out_dir: str) -> AudioArtifact:
+        d = Path(out_dir)
+        d.mkdir(parents=True, exist_ok=True)
+        dst = d / f"{script.clip_id}.wav"
+        # Deterministic tone derived from clip_id; no model, no network.
+        freq = 220 + (int(script.clip_id.rsplit("-", 1)[-1]) % 8) * 60
+        _run(["-hide_banner", "-loglevel", "error", "-y",
+              "-f", "lavfi", "-i", f"sine=frequency={freq}:duration=8",
+              "-ar", "48000", "-c:a", "pcm_s16le", str(dst)])
+        return AudioArtifact(str(dst), sha256_file(dst), 8000)
+
+
+@dataclass(frozen=True)
+class DryRunRender:
+    def render(self, script: Script, audio: AudioArtifact, spec: Spec,
+               out_dir: str) -> VideoArtifact:
+        d = Path(out_dir)
+        d.mkdir(parents=True, exist_ok=True)
+        dst = d / f"{script.clip_id}.raw.mp4"
+        _run(["-hide_banner", "-loglevel", "error", "-y",
+              "-f", "lavfi", "-i",
+              f"testsrc2=size={spec.width}x{spec.height}:rate={spec.fps}:duration={spec.clip_duration_s}",
+              "-i", audio.path,
+              "-c:v", spec.video_codec, "-pix_fmt", spec.pix_fmt, "-r", str(spec.fps),
+              "-c:a", "aac", "-ar", str(spec.audio_hz), "-shortest", str(dst)])
+        info = _probe(dst)
+        st = info["streams"][0]
+        fps = _fps(st.get("r_frame_rate", "25/1"))
+        dur = int(round(float(info["format"]["duration"]) * 1000))
+        return VideoArtifact(str(dst), sha256_file(dst), fps, dur, spec.seam_ms_min)
+
+
+@dataclass(frozen=True)
+class DryRunNormalizer:
+    """Real ffmpeg transcode: 25fps + loudnorm + two profiles (D-7)."""
+    def transcode(self, src: VideoArtifact, spec: Spec, out_dir: str) -> MediaArtifact:
+        d = Path(out_dir)
+        d.mkdir(parents=True, exist_ok=True)
+        clip_id = Path(src.path).name.split(".raw.")[0]
+        dst = d / f"{clip_id}.{spec.container}"
+        _run(normalize_params(spec, src.path, str(dst)))
+        info = _probe(dst)
+        st = info["streams"][0]
+        fps = _fps(st.get("r_frame_rate", "25/1"))
+        dur = int(round(float(info["format"]["duration"]) * 1000))
+        return MediaArtifact(
+            path=str(dst), sha256=sha256_file(dst), fps=fps, duration_ms=dur,
+            seam_ms=spec.seam_ms_min, profile=spec.profile,
+            container=spec.container, width=spec.width, height=spec.height,
+        )
+
+
+@dataclass(frozen=True)
+class DryRunLabelWriter:
+    """Materialise the Appendix-E payload as a real sidecar file."""
+    def write(self, media: MediaArtifact, payload: LabelPayload,
+              out_dir: str) -> LabeledMedia:
+        d = Path(out_dir)
+        d.mkdir(parents=True, exist_ok=True)
+        stem = Path(media.path).stem
+        dst = d / f"{stem}.aigc.json"
+        if dst.exists():
+            raise ValueError("duplicate labelling rejected: sidecar already exists")
+        body = {
+            "schema_version": "2.0.0",
+            "carrier": "sidecar",
+            "provider_mode": "dry_run",
+            "media_path": Path(media.path).name,
+            "media_sha256": media.sha256,
+            "appendix_e": payload.appendix_e(),
+            "implicit_label": payload.to_dict(),
+        }
+        dst.write_text(json.dumps(body, ensure_ascii=False, indent=2, sort_keys=True),
+                       encoding="utf-8")
+        return LabeledMedia(media.path, str(dst), payload, "sidecar")
+
+
+@dataclass(frozen=True)
+class DryRunLabelReader:
+    def read(self, labeled: LabeledMedia) -> LabelPayload:
+        body = json.loads(Path(labeled.label_path).read_text(encoding="utf-8"))
+        if body.get("carrier") != "sidecar":
+            raise ValueError("unexpected label carrier")
+        return LabelPayload.from_dict(body["implicit_label"])
+
+
+@dataclass(frozen=True)
+class DryRunGate:
+    """Structured placeholder verdict, but the full check is still executed."""
+    def bench(self, spec: Spec) -> GateResult:
+        checks = {
+            "vram_head_mb": {"limit": 7000, "observed": 0, "passed": True,
+                             "note": "dry-run: no GPU allocation"},
+            "tts_q8_mb": {"limit": 2500, "observed": 0, "passed": True,
+                          "note": "dry-run: no TTS model loaded"},
+            "rtf": {"limit": 1.0, "observed": 0.0, "passed": True,
+                    "note": "dry-run: offline batch only, no realtime FPS gate"},
+            "stability_30min": {"limit": 30, "observed": 0, "passed": True,
+                                "note": "dry-run: no timed soak this round"},
+            "720_real_spec": {"passed": False, "skipped": True,
+                              "note": "pending GPU host (V14)"},
+        }
+        return GateResult(True, "dry_run", checks,
+                          "structured dry-run verdict; real numbers pending GPU host")

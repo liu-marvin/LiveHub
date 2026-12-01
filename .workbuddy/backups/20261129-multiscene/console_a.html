@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<!--
+  console-A profile skeleton (DRY-RUN). Pure static: no build chain, no framework CDN.
+  The header env/mode badge is a dropdown bound to GET/POST /api/mode; it only
+  switches the in-process runtime mode, never the server-written env/provider_mode.
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>liveHub 控制台 · A 内容工厂</title>
+<style>
+  :root { --line:#d9dee6; --ink:#1d2430; --muted:#5b6675; --bg:#f6f8fb; --card:#fff; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+         color:var(--ink); background:var(--bg); }
+  header.top { display:flex; align-items:center; gap:16px; padding:12px 20px; background:#12243d; color:#fff; }
+  header.top h1 { font-size:16px; margin:0; font-weight:600; }
+  header.top nav { margin-left:auto; display:flex; gap:8px; align-items:center; }
+  header.top a { color:#cfe0f5; text-decoration:none; padding:4px 10px; border:1px solid #3a567c; border-radius:6px; font-size:13px; }
+  header.top a[aria-current="page"] { background:#2b4a74; color:#fff; }
+  /* Header env/mode dropdown: click the badge to open it. */
+  .env-switch { position:relative; display:inline-flex; align-items:center; }
+  button.env-trigger { display:inline-flex; align-items:center; gap:4px; padding:0;
+                       background:transparent; border:0; cursor:pointer; }
+  button.env-trigger:focus-visible { outline:2px solid #ffd76a; outline-offset:3px; border-radius:999px; }
+  .env-caret { color:#cfe0f5; font-size:10px; line-height:1; }
+  .env-menu { position:absolute; right:0; top:calc(100% + 10px); z-index:60; width:330px;
+              background:#fff; color:var(--ink); border:1px solid var(--line); border-radius:10px;
+              box-shadow:0 14px 34px rgba(8,22,42,.25); padding:12px; text-align:left; }
+  .env-menu[hidden] { display:none; }
+  .env-menu h3 { margin:0 0 4px; font-size:13px; font-weight:600; }
+  .env-menu .hint { margin:0 0 10px; }
+  button.env-opt { display:block; width:100%; text-align:left; cursor:pointer; color:var(--ink);
+                   background:#fbfcfe; border:1px solid var(--line); border-radius:8px;
+                   padding:8px 10px; margin-bottom:6px; font-size:13px; }
+  button.env-opt:hover { border-color:#2b4a74; }
+  button.env-opt[aria-checked="true"] { border-color:#2b4a74; background:#e5effa; }
+  button.env-opt .opt-name { font-weight:600; }
+  button.env-opt .opt-desc { display:block; color:var(--muted); font-size:12px; margin-top:2px; }
+  .env-menu label.env-label { display:block; color:var(--muted); font-size:12px; margin:8px 0 4px; }
+  .env-menu input { width:100%; }
+  .env-note { margin-top:8px; color:var(--muted); font-size:12px; white-space:pre-wrap; }
+  main { max-width:1180px; margin:0 auto; padding:20px; display:grid; gap:16px; }
+  section.card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  section.card > h2 { font-size:15px; margin:0 0 12px; font-weight:600; }
+  .hint { color:var(--muted); font-size:12px; margin:0 0 12px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; }
+  .tile { border:1px solid var(--line); border-radius:8px; padding:10px; background:#fbfcfe; }
+  .tile .k { font-size:12px; color:var(--muted); }
+  .tile .v { font-size:18px; font-weight:600; margin-top:4px; }
+  .badge { display:inline-flex; align-items:center; gap:5px; padding:2px 9px; border-radius:999px;
+           font-size:12px; font-weight:600; border:1px solid currentColor; }
+  .badge-icon { font-size:11px; }
+  .row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+  button.act { border:1px solid #2b4a74; background:#2b4a74; color:#fff; border-radius:7px;
+               padding:7px 14px; cursor:pointer; font-size:13px; }
+  button.act.secondary { background:#fff; color:#2b4a74; }
+  input, select { border:1px solid var(--line); border-radius:6px; padding:6px 9px; font-size:13px; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; }
+  #global-error { display:none; padding:10px 14px; border-radius:8px; background:#fdeaea;
+                  color:#a12626; border:1px solid #e6b3b3; font-size:13px; }
+  .state-strip { display:flex; gap:8px; flex-wrap:wrap; }
+  footer { max-width:1180px; margin:0 auto; padding:0 20px 28px; color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body data-profile="A">
+<header class="top">
+  <h1>liveHub 控制台 · 内容工厂 (A)</h1>
+  <nav>
+    <div class="env-switch" id="env-switch">
+      <button class="env-trigger" id="env-badge" type="button" aria-haspopup="menu"
+              aria-expanded="false" aria-controls="env-menu"
+              aria-label="运行环境 / 模式，点击展开切换"></button>
+      <div class="env-menu" id="env-menu" role="menu" aria-label="运行环境 / 模式" hidden>
+        <h3>运行环境 / 模式</h3>
+        <p class="hint">切换通过 <code>POST /api/mode</code> 生效，只改进程内运行模式。</p>
+        <button class="env-opt" id="env-opt-dry" type="button" role="menuitemradio"
+                aria-checked="true" data-mode="dry_run">
+          <span class="opt-name">◈ DRY_RUN（演练）</span>
+          <span class="opt-desc">仅记录意图，不启动 ffmpeg、不外连。</span>
+        </button>
+        <button class="env-opt" id="env-opt-live" type="button" role="menuitemradio"
+                aria-checked="false" data-mode="live">
+          <span class="opt-name">◆ LIVE（真实推流）</span>
+          <span class="opt-desc">需 RTMP 地址；由 ffmpeg 循环推流。</span>
+        </button>
+        <label class="env-label" for="env-rtmp">RTMP 地址（切 LIVE 时填写，仅存进程内存）</label>
+        <input id="env-rtmp" type="text" size="36" autocomplete="off" placeholder="rtmp://…/live/推流码">
+        <div class="env-note" id="env-note" role="status" aria-live="polite"></div>
+      </div>
+    </div>
+    <a href="/console-a" aria-current="page">A 内容工厂</a>
+    <a href="/console-b">B 播出导演</a>
+  </nav>
+</header>
+
+<main>
+  <div id="global-error" role="alert" aria-live="assertive"></div>
+
+  <!-- A: 八级 Job 看板 -->
+  <section class="card" id="sec-jobs">
+    <h2>八级 Job 看板</h2>
+    <p class="hint">数据源 <code>GET /api/status?profile=A</code>；状态用「颜色 + 图标 + 文字」三重编码。</p>
+    <div class="grid" id="job-stages"><div class="state-strip" id="job-state"></div></div>
+  </section>
+
+  <!-- A: 模型驱动内容生成 -->
+  <section class="card" id="sec-generate">
+    <h2>内容生成（图片 + 主题 → 切片）</h2>
+    <p class="hint">
+      上传人物形象图 / 产品图 / 道具图 / 背景图，填写主题，生成脚本并进入现有八级流水线。
+      未配置大模型接口时使用本地确定性生成；配置了 base_url+api_key（GENERATION_* 环境变量）则调用多模态大模型。
+      <code>POST /api/generate</code>。
+    </p>
+    <div class="grid" style="margin-bottom:10px">
+      <label>主题 <input id="gen-theme" value="" size="20" placeholder="例如：夏季连衣裙"></label>
+      <label>产品ID <input id="gen-product" value="" size="14" placeholder="可选"></label>
+      <label>数量 <input id="gen-count" type="number" min="1" max="50" value="1" size="6"></label>
+      <label>时长(秒) <input id="gen-duration" type="number" min="2" max="60" value="8" size="6"></label>
+    </div>
+    <div class="grid" style="margin-bottom:10px">
+      <label>人物形象图 <input id="gen-person" type="file" accept="image/*"></label>
+      <label>产品图 <input id="gen-product-img" type="file" accept="image/*"></label>
+      <label>背景图 <input id="gen-bg" type="file" accept="image/*"></label>
+      <label>道具图 <input id="gen-props" type="file" accept="image/*" multiple></label>
+    </div>
+    <div style="margin-bottom:10px">
+      <label>补充提示词 <textarea id="gen-prompt" placeholder="风格、卖点、口播要求…"></textarea></label>
+    </div>
+    <div class="row">
+      <button class="act" id="btn-generate" type="button">生成切片</button>
+      <span id="gen-state" class="state-strip"></span>
+    </div>
+    <pre id="gen-result" class="hint" style="white-space:pre-wrap"></pre>
+  </section>
+
+  <!-- A: 打包 -->
+  <section class="card" id="sec-bundle">
+    <h2>打包 / Bundle 版本</h2>
+    <p class="hint">只读骨架：<code>POST /api/batch</code>（批量补料）、<code>POST /api/bundle</code>（打包）。本轮不自动触发写操作。</p>
+    <div class="row">
+      <span class="hint">ACTIVE bundle</span>
+      <span id="active-bundle" class="badge" style="color:#4a5568;background:#eef1f5">○ 未读取</span>
+      <button class="act secondary" id="btn-refresh-a" type="button">刷新只读状态</button>
+    </div>
+  </section>
+
+  <!-- A: 自动投产状态 -->
+  <section class="card" id="sec-scheduler">
+    <h2>自动投产状态</h2>
+    <div id="scheduler-facts" class="grid"></div>
+  </section>
+
+  <!-- 共享：审计中心（env 分色） -->
+  <section class="card" id="sec-audit">
+    <h2>审计中心（共享 · env 分色）</h2>
+    <p class="hint">只读 <code>GET /api/audit</code>；时序真值为自增 <code>audit_id</code>，<code>occurred_at</code> 仅作展示。</p>
+    <div class="row" style="margin-bottom:10px">
+      <label for="audit-env">env 筛选</label>
+      <select id="audit-env">
+        <option value="">全部</option>
+        <option value="DRY_RUN">DRY_RUN</option>
+        <option value="GRAY">GRAY</option>
+        <option value="LIVE">LIVE</option>
+      </select>
+      <label for="audit-limit">条数</label>
+      <input id="audit-limit" type="number" min="1" max="200" value="20">
+      <button class="act secondary" id="btn-audit" type="button">加载</button>
+    </div>
+    <div id="audit-state" class="state-strip"></div>
+    <table>
+      <thead><tr><th>audit_id</th><th>env</th><th>event_type</th><th>action / result</th><th>occurred_at</th><th>trace_id</th></tr></thead>
+      <tbody id="audit-rows"></tbody>
+    </table>
+  </section>
+</main>
+
+<footer>console 单一壳 · profile A · 本地 DRY-RUN · 不接真实平台 / 不 LIVE</footer>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,164 @@
+"""APScheduler-triggered auto production. Shares dispatch_batch with manual input.
+
+The pause gate is an explicit in-memory flag at runtime (D-25). Its persistent
+truth is the append-only audit_event stream, read ONCE at construction so a
+restart can never turn into an implicit resume.
+"""
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+
+from infra.alerter import emit
+from infra.idem import make_key
+from infra.timebase import FakeClock, wall_ms
+from shared_core.policy_config import get as policy_get
+from shared_core.provider_ports import Ports
+from shared_core.unified_spec import Spec
+
+from . import job_orchestrator as orch
+
+_PAUSE_ACTION = "auto_publish_pause"
+_RESUME_ACTION = "auto_publish_resume"
+
+
+def make_batch_id(trigger_source: str, floor_ms: int, ref_version: str,
+                  room_id: str = "default") -> str:
+    """window_floor from scheduled_run_time, NEVER now(): replay-safe (V7)."""
+    return make_key("BND", trigger_source, str(floor_ms), ref_version, room_id)
+
+
+def _consecutive_failures(conn: sqlite3.Connection) -> int:
+    """Observation helper over persisted batch states. NOT a gate (D-25):
+    cron_job() writes a new RUNNING row before executing, so a count derived
+    from this table is truncated by that very row.
+
+    Uses insertion order (rowid): under FakeClock every batch shares one
+    created_at_ms, and batch_id is a hash rather than a time-ordered value,
+    so sorting by those two columns would pick the wrong "latest" row.
+    """
+    rows = conn.execute(
+        "SELECT state FROM content_batch ORDER BY rowid DESC"
+    ).fetchall()
+    n = 0
+    for r in rows:
+        if r["state"] == "FAILED":
+            n += 1
+        else:
+            break
+    return n
+
+
+@dataclass
+class AutoPublishScheduler:
+    conn: sqlite3.Connection
+    registry: dict
+    ports: Ports
+    spec: Spec
+    bundles_dir: Path
+    clock: FakeClock = field(default_factory=FakeClock)
+    policy: dict | None = None
+    paused: bool = False
+    _failure_streak: int = 0
+    _aps: BackgroundScheduler | None = None
+
+    def __post_init__(self) -> None:
+        """Restore the gate from persisted state, ONCE at construction.
+
+        Runtime gating stays in memory (D-25). Reading here rather than on
+        every cron avoids truncation by cron_job()'s own RUNNING batch row.
+        A restart therefore keeps a pause in force until an explicit
+        resume_scheduler(); an already-recovered restart stays recovered.
+        """
+        row = self.conn.execute(
+            "SELECT action, subject_id FROM audit_event WHERE action IN (?,?) "
+            "ORDER BY occurred_at DESC, audit_id DESC LIMIT 1",
+            (_PAUSE_ACTION, _RESUME_ACTION),
+        ).fetchone()
+        self.paused = bool(row and row["action"] == _PAUSE_ACTION)
+        self._failure_streak = 0
+        if self.paused and row["subject_id"]:
+            # subject_id is the exact batch that tripped the pause. Reading by
+            # key avoids guessing recency from non-monotonic timestamps/hashes.
+            last = self.conn.execute(
+                "SELECT consecutive_failures FROM content_batch WHERE batch_id=?",
+                (row["subject_id"],),
+            ).fetchone()
+            if last is not None:
+                self._failure_streak = int(last["consecutive_failures"] or 0)
+
+    def threshold(self) -> int:
+        return int(policy_get("auto_publish_pause_threshold", 3, self.policy))
+
+    def is_paused(self) -> bool:
+        """The paused flag is the single explicit gate (D-25). Deriving the gate
+        from historical batch states made resume_scheduler() a no-op: after 3
+        failures the rows stayed FAILED, so is_paused() remained True forever.
+        """
+        return self.paused
+
+    def resume_scheduler(self) -> None:
+        """Explicit recovery only; auto-resume is forbidden. Clears both the gate
+        and the streak, and persists a resume event so a later restart does not
+        silently undo the recovery.
+        """
+        self.paused = False
+        self._failure_streak = 0
+        emit(self.conn, "policy_change", _RESUME_ACTION,
+             "explicit resume: gate and streak cleared",
+             result="restore", trace_id="scheduler-resume")
+
+    def cron_job(self, scheduled_floor_ms: int | None = None) -> dict[str, Any]:
+        if self.is_paused():
+            return {"skipped": "paused",
+                    "consecutive_failures": self._failure_streak,
+                    "db_consecutive_failures": _consecutive_failures(self.conn)}
+        hours = int(policy_get("production_window_hours", 6, self.policy))
+        floor = scheduled_floor_ms or self.clock.window_floor_ms(hours)
+        bid = make_batch_id("scheduler", floor,
+                            self.registry["versions"]["ref_data_registry"])
+        size = int(policy_get("batch_size", 20, self.policy))
+        ctx = orch.dispatch_batch(
+            self.conn, self.registry, self.ports, self.spec, str(self.bundles_dir),
+            batch_id=bid, trigger_source="scheduler", count=size, clock=self.clock,
+            policy=self.policy,
+        )
+        try:
+            result = orch.run_batch(ctx)
+            self._failure_streak = 0
+            self.conn.execute(
+                "UPDATE content_batch SET state='PUBLISHED', consecutive_failures=0, "
+                "updated_at_ms=? WHERE batch_id=?", (wall_ms(), bid))
+            return result
+        except Exception as exc:
+            self._failure_streak += 1
+            fails = self._failure_streak
+            self.conn.execute(
+                "UPDATE content_batch SET state='FAILED', consecutive_failures=?, "
+                "updated_at_ms=? WHERE batch_id=?", (fails, wall_ms(), bid))
+            if fails >= self.threshold():
+                self.paused = True
+                emit(self.conn, "policy_change", _PAUSE_ACTION,
+                     f"consecutive failures={fails}; audit gate unchanged",
+                     subject_id=bid, trace_id=bid)
+            return {"batch_id": bid, "state": "FAILED", "error": str(exc),
+                    "consecutive_failures": fails, "paused": self.paused}
+
+    def start_scheduler(self) -> BackgroundScheduler:
+        expr = str(policy_get("cron_expr", "0 2 * * *", self.policy))
+        aps = BackgroundScheduler(timezone="UTC")
+        aps.add_job(self.cron_job, CronTrigger.from_crontab(expr), id="auto_publish",
+                    replace_existing=True)
+        aps.start()
+        self._aps = aps
+        return aps
+
+    def shutdown(self) -> None:
+        if self._aps is not None:
+            self._aps.shutdown(wait=False)
+            self._aps = None

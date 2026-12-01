@@ -1,0 +1,165 @@
+export type Mode = 'unconfigured' | 'live';
+export type View = 'A' | 'B' | 'audit' | 'alerts';
+
+export interface Envelope<T> {
+  code: number;
+  message: string;
+  data: T;
+  trace_id: string;
+  ts: string;
+}
+
+export interface StatusA {
+  env: string;
+  provider_mode: string;
+  profile: string;
+  stage_distribution: Record<string, number>;
+  active_bundle: string | null;
+  batches: number;
+  generation_mode: string;
+  generation_available: boolean;
+  scheduler_running: boolean;
+}
+
+export interface StatusB {
+  env: string;
+  provider_mode: string;
+  compliance_state: string;
+  active_bundle: string | null;
+  broadcast_events: number;
+  play_events: number;
+  audit_events: number;
+  latency_ms: number;
+  latency_samples: number;
+  latency_note: string;
+}
+
+export interface ModeSnapshot {
+  mode: Mode;
+  streaming: boolean;
+  last_error?: string;
+  rtmp_endpoint_redacted?: string;
+  restart_count?: number;
+}
+
+export interface SceneParamsPayload {
+  person_image?: string;
+  product_image?: string;
+  product_price?: string;
+  promo_price?: string;
+  product_intro?: string;
+  music?: string;
+  chat_topic?: string;
+  chat_tone?: string;
+  course_topic?: string;
+  key_points?: string;
+  depth?: string;
+  store_image?: string;
+  store_name?: string;
+  address?: string;
+  package?: string;
+  room_count?: number;
+  suffix?: string;
+}
+
+export interface GeneratePayload {
+  theme: string;
+  person_image?: string;
+  product_image?: string;
+  scenes: string[];
+  count: number;
+  scene_params?: SceneParamsPayload;
+  request_id?: string;
+}
+
+export interface BatchPayload {
+  batch_id?: string;
+  trigger_source: 'manual' | 'scheduler';
+  count: number;
+}
+
+export interface EventPayload {
+  source: string;
+  kind: string;
+  event_id: string;
+  user?: string;
+  text?: string;
+  intent?: string;
+  room_id?: string;
+}
+
+export interface AuditRow {
+  audit_id: number;
+  event_type: string;
+  action: string;
+  actor: string;
+  actor_role: string;
+  actor_source: string;
+  result: string;
+  reason: string;
+  env: string;
+  occurred_at: string;
+}
+
+export interface AlertRow {
+  alert_id: number;
+  event_type: string;
+  severity: string;
+  channel: string;
+  delivered: number;
+  detail_json: string;
+  created_at: string;
+}
+
+export interface PreviewClip {
+  clip_id: string;
+  semantic?: { intent?: string; role?: string; topic?: string };
+  media?: string;
+  response_key?: string;
+  available: boolean;
+}
+
+export interface PreviewIndex {
+  bundle_version: string;
+  carrier: string;
+  clip_count: number;
+  clips: PreviewClip[];
+}
+
+export interface PlayLogEntry {
+  type: string;
+  clip_id?: string;
+  state?: string;
+  message?: string;
+  at: number;
+}
+
+export interface SceneEventPreset {
+  key: string;
+  label: string;
+  text: string;
+  intent: string;
+}
+
+export interface SceneInfo {
+  key: string;
+  label: string;
+  bundle_version: string | null;
+  event_library: string | null;
+  configured: boolean;
+  events: SceneEventPreset[];
+}
+
+export interface SceneCatalog {
+  default_scene: string;
+  current_scene: string;
+  scenes: SceneInfo[];
+}
+
+export interface SceneSwitchResult {
+  scene: string;
+  label: string;
+  bundle_version: string | null;
+  configured: boolean;
+  events: SceneEventPreset[];
+}

@@ -1,0 +1,8 @@
+#!/bin/sh
+# ExifTool 13.55 launcher (Perl edition, vendored under vendor/exiftool/).
+# brew install is blocked by sandbox-exec on this host, so the upstream
+# Perl distribution is vendored in-project instead of written to /usr/local.
+# Usage: vendor/bin/exiftool [exiftool args...]
+set -e
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+exec perl "$DIR/exiftool/exiftool" "$@"

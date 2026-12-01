@@ -1,0 +1,29 @@
+"""A-side cost ledger only (B-side GPU/LLM cost accounts deleted in V2.0)."""
+from __future__ import annotations
+
+import sqlite3
+
+from infra.timebase import wall_ms
+
+
+def record(conn: sqlite3.Connection, batch_id: str, job_id: str, kind: str,
+           amount_micros: int = 0, detail: str = "{}") -> str:
+    import hashlib
+    cost_id = "cost-" + hashlib.sha256(f"{batch_id}|{job_id}|{kind}".encode()).hexdigest()[:32]
+    now = wall_ms()
+    conn.execute(
+        "INSERT OR IGNORE INTO cost_ledger"
+        "(cost_id,batch_id,job_id,kind,amount_micros,currency,provider_mode,budget_tag,"
+        " detail_json,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (cost_id, batch_id, job_id, kind, amount_micros, "CNY", "dry_run",
+         "dry_run_zero_external_cost", detail, now, now),
+    )
+    return cost_id
+
+
+def batch_total(conn: sqlite3.Connection, batch_id: str) -> int:
+    row = conn.execute(
+        "SELECT COALESCE(SUM(amount_micros),0) AS n FROM cost_ledger WHERE batch_id=?",
+        (batch_id,),
+    ).fetchone()
+    return int(row["n"])

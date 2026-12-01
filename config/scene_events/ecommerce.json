@@ -1,0 +1,10 @@
+{
+  "scene": "ecommerce",
+  "presets": [
+    { "key": "enter", "label": "新用户进场", "text": "你好，刚进来", "intent": "welcome" },
+    { "key": "chat", "label": "用户交流", "text": "这个怎么用？", "intent": "smalltalk" },
+    { "key": "gift", "label": "用户刷礼物", "text": "礼物", "intent": "thanks" },
+    { "key": "chat", "label": "用户提问", "text": "多少钱？", "intent": "price" },
+    { "key": "timer", "label": "冷场抛话", "text": "", "intent": "product" }
+  ]
+}

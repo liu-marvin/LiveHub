@@ -1,0 +1,31 @@
+{
+  "ref_version": "ref-2026-11-27-01",
+  "_comment": "Versioned assets for the rule-based expansion matrix. Zero generative models (U-5). Combination count must keep >=3x headroom over daily_target=200 (V6).",
+  "templates": [
+    {"template_id": "t01", "tone": "friendly", "expression": "plain", "topic": "开场", "intent": "greeting", "role": "ack", "text": "{时间问候}，{称呼}！欢迎进来，今天聊聊{商品名}。"},
+    {"template_id": "t02", "tone": "friendly", "expression": "plain", "topic": "价格", "intent": "price", "role": "core", "text": "{称呼}问价格，{商品名}是{价位档}，{卖点}。"},
+    {"template_id": "t03", "tone": "professional", "expression": "plain", "topic": "卖点", "intent": "feature", "role": "core", "text": "{商品名}的{卖点}，在{场景}用起来很顺手。"},
+    {"template_id": "t04", "tone": "professional", "expression": "plain", "topic": "规格", "intent": "spec", "role": "core", "text": "{称呼}看规格：{商品名}是{卖点}，{场景}也够用。"},
+    {"template_id": "t05", "tone": "friendly", "expression": "plain", "topic": "收尾", "intent": "thanks", "role": "tail", "text": "谢谢{称呼}的陪伴，{商品名}就先聊到这儿。"},
+    {"template_id": "t06", "tone": "professional", "expression": "plain", "topic": "重复", "intent": "repeat", "role": "repeat", "text": "{称呼}没听清，我再说一次：{商品名}，{卖点}。"},
+    {"template_id": "t07", "tone": "neutral", "expression": "plain", "topic": "通用", "intent": "general", "role": "single", "text": "{时间问候}，{商品名}在{场景}也合适。"},
+    {"template_id": "t08", "tone": "neutral", "expression": "plain", "topic": "开场", "intent": "greeting", "role": "ack", "text": "{称呼}来了呀，{场景}用{商品名}挺方便。"}
+  ],
+  "variable_slots": {
+    "时间问候": ["早上好", "下午好", "晚上好"],
+    "称呼": ["家人们", "朋友们", "各位", "宝子们"],
+    "商品名": ["p001", "p002"],
+    "价位档": ["两位数价位", "百元内价位", "入门价位"],
+    "卖点": ["保温耐用", "轻便好收纳", "细节做工扎实", "日常通勤合适"],
+    "场景": ["通勤路上", "办公室里", "周末出门"]
+  },
+  "expression_variants": {
+    "v_plain": {"suffix": ""},
+    "v_warm": {"suffix": " 欢迎多看看～"},
+    "v_calm": {"suffix": " 不着急，慢慢挑。"},
+    "v_short": {"suffix": " 就这样。"}
+  },
+  "tone_groups": ["friendly", "professional", "neutral"],
+  "_slot_resolution": {"商品名": "product_db id; resolved to product name, never free text"},
+  "_capacity_note": "8 templates x 3 greetings x 4 address x 2 products x 3 price x 4 selling points x 3 scenes x 4 variants = 27648 combinations (>=3x of 200)."
+}
