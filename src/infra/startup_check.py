@@ -72,14 +72,15 @@ def _check_policy(cfg: dict[str, Any], schema: dict[str, Any],
     return effective
 
 
-def _check_variables(schema: dict[str, Any], env: str,
+def _check_variables(schema: dict[str, Any], cfg: dict[str, Any], env: str,
                      detail: dict[str, str], missing: list[str]) -> None:
     for spec in schema.get("variables", []):
         name = str(spec["name"])
         value = _raw_value(name)
+        policy_gate = spec.get("required_if_policy")
         required = bool(spec.get("required")) or (
             bool(spec.get("required_if_env")) and spec.get("required_if_env") == env
-        )
+        ) or (bool(policy_gate) and bool(cfg.get(str(policy_gate))))
         if not value:
             detail[name] = "missing" if required else "unset"
             if required:
@@ -92,13 +93,19 @@ def _check_variables(schema: dict[str, Any], env: str,
         detail[name] = "configured"
 
 
-def _check_any_of(schema: dict[str, Any], detail: dict[str, str], missing: list[str]) -> None:
+def _check_any_of(schema: dict[str, Any], cfg: dict[str, Any],
+                  detail: dict[str, str], missing: list[str]) -> None:
     for group in schema.get("any_of", []):
+        group_id = str(group["id"])
+        policy_gate = group.get("required_if_policy")
+        if policy_gate and not bool(cfg.get(str(policy_gate))):
+            detail[group_id] = "not_required"
+            continue
         names = [str(n) for n in group.get("names", [])]
         ok = any(_raw_value(n) for n in names)
-        detail[str(group["id"])] = "configured" if ok else "missing"
+        detail[group_id] = "configured" if ok else "missing"
         if not ok:
-            missing.append(str(group["id"]))
+            missing.append(group_id)
 
 
 def _check_tools(schema: dict[str, Any], detail: dict[str, str], missing: list[str]) -> None:
@@ -122,8 +129,8 @@ def verify_real_environment(config_path: str | None = None,
     detail: dict[str, str] = {}
     missing: list[str] = []
     env = _check_policy(cfg, schema, detail, missing)
-    _check_variables(schema, env, detail, missing)
-    _check_any_of(schema, detail, missing)
+    _check_variables(schema, cfg, env, detail, missing)
+    _check_any_of(schema, cfg, detail, missing)
     _check_tools(schema, detail, missing)
     return EnvCheckResult(ok=not missing, missing=tuple(missing), detail=detail)
 

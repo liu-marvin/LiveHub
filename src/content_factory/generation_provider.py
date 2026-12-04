@@ -110,9 +110,16 @@ class GenerationRequest:
     # 空 => 旧版单主题行为。非空 => 每个场景一个批次，
     # 每批 ``count`` 个片段。取值在 API 边界校验。
     scenes: list[str] = field(default_factory=list)
-    # 场景专属参数（商品价格/促销价/商品介绍/音乐名等）。
+    # 场景专属参数（主播介绍/SKU 描述/商品价格/音乐名等）。
     # 写入 Script.slot_values，零 DDL 变更；默认空保持旧行为。
     scene_params: dict[str, str] = field(default_factory=dict)
+    clip_category: str = ""
+    action: str = ""
+    trigger_phrases: tuple[str, ...] = ()
+    has_variable_info: bool = False
+    interruptible: bool = False
+    in_pose: str = ""
+    out_pose: str = ""
     # 内部字段：仅由 API 在重放历史上 FAILED 的批次时设置。
     # 它会改变 clip_ids，使重试绝不与旧批次的
     # qc_review / contract_id 行冲突。绝不作为客户端请求字段暴露。
@@ -204,6 +211,13 @@ def _make_script(req: GenerationRequest, idx: int, text: str, out_dir: str,
         out_dir=out_dir,
         asset_refs=refs,
         generation_mode="model_generation",
+        clip_category=req.clip_category,
+        action=req.action,
+        trigger_phrases=tuple(req.trigger_phrases),
+        has_variable_info=req.has_variable_info,
+        interruptible=req.interruptible,
+        in_pose=req.in_pose,
+        out_pose=req.out_pose,
     )
 
 
@@ -236,7 +250,11 @@ def _scene_param_hint(scene: str, req: GenerationRequest) -> str:
     if not params:
         return ""
     labels: dict[str, tuple[str, ...]] = {
-        "ecommerce": ("product_price", "promo_price", "product_intro"),
+        "ecommerce": (
+            "host_intro", "sku_name", "product_price", "promo_price",
+            "product_intro", "product_selling_points", "product_features",
+            "after_sales_service",
+        ),
         "talent": ("music",),
         "chitchat": ("chat_topic", "chat_tone"),
         "knowledge": ("course_topic", "key_points", "depth"),
@@ -244,7 +262,10 @@ def _scene_param_hint(scene: str, req: GenerationRequest) -> str:
         "matrix": ("theme", "room_count", "suffix"),
     }
     prefixes = {
+        "host_intro": "主播介绍", "sku_name": "商品", "sku_id": "SKU",
         "product_price": "原价", "promo_price": "促销价",
+        "product_selling_points": "卖点", "product_features": "功能",
+        "after_sales_service": "售后",
         "music": "背景音乐", "chat_topic": "今晚聊", "chat_tone": "语气",
         "course_topic": "本节主题", "key_points": "要点", "depth": "深度",
         "store_name": "门店", "address": "地址", "package": "团购套餐",

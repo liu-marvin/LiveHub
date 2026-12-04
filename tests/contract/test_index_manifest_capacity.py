@@ -91,8 +91,9 @@ def test_build_five_indexes_returns_seven_indexes():
     indexes = build_five_indexes(man, load_registry()["taxonomy"])
     assert set(indexes) == {
         "by_intent", "by_role", "by_topic", "by_intent_role", "by_clip_id", "by_keyword", "by_kind",
+        "by_product", "by_trigger_phrase",
     }
-    assert len(indexes) == 7
+    assert len(indexes) == 9
     for k in ("by_intent", "by_role", "by_topic", "by_intent_role", "by_clip_id"):
         assert indexes[k], f"主索引 {k} 不得为空"
     assert indexes["by_clip_id"] == {cid: [cid] for cid in ids}

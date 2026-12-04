@@ -14,7 +14,9 @@ from shared_core.policy_config import get as policy_get
 
 _ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_SCRIPT = _ROOT / "migrations" / "001_init.sql"
+SCENE_STRATEGY_SCRIPT = _ROOT / "migrations" / "002_scene_strategy.sql"
 EXPECTED_SCHEMA_VERSION = "001"
+EXPECTED_SCHEMA_VERSION_SCENE_STRATEGY = "002"
 
 _CONNECT_PRAGMAS = (
     "PRAGMA foreign_keys=ON",

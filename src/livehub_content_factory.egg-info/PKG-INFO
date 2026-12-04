@@ -1,0 +1,8 @@
+Metadata-Version: 2.4
+Name: livehub-content-factory
+Version: 2.0.0
+Summary: System A content factory with real provider backends (V2.0)
+Requires-Python: >=3.13
+Requires-Dist: pydantic==2.14.4
+Requires-Dist: pydantic-settings==2.16.3
+Requires-Dist: PyYAML==6.0.2

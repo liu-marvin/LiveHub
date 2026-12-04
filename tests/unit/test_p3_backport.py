@@ -102,7 +102,8 @@ def test_obs_fail_loud_and_permission_split(monkeypatch):
         restricted.call("GetCurrentProgramScene")
     with pytest.raises(PermissionError):
         restricted.call("SetCurrentProgramScene")
-    director = obs_client.ObsDirector()
+    # 显式传入单缓冲模式槽位，避免双缓冲验证
+    director = obs_client.ObsDirector(slots=("媒体", "媒体"))
     with pytest.raises(obs_client.ObsUnavailable):
         director.switch("clips/a.mp4")
 

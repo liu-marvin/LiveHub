@@ -54,7 +54,22 @@ function clipText(clip: PreviewClip): string {
     semantic.intent ?? '',
     semantic.role ?? '',
     semantic.topic ?? '',
+    clip.product_id ?? '',
+    clip.clip_category ?? semantic.clip_category ?? '',
+    clip.action ?? semantic.action ?? '',
+    ...(clip.trigger_phrases ?? semantic.trigger_phrases ?? []),
+    clip.in_pose ?? semantic.in_pose ?? '',
+    clip.out_pose ?? semantic.out_pose ?? '',
+    clip.interruptible ? 'interruptible' : '',
   ].join(' ').toLowerCase();
+}
+
+function inPose(clip: PreviewClip): string {
+  return (clip.in_pose ?? clip.semantic?.in_pose ?? '').trim();
+}
+
+export function outPose(clip: PreviewClip): string {
+  return (clip.out_pose ?? clip.semantic?.out_pose ?? '').trim();
 }
 
 function matchesHints(clip: PreviewClip, hints: readonly string[]): boolean {
@@ -71,13 +86,19 @@ function pickFrom(
   currentClipId: string,
   hints: readonly string[],
   random: () => number,
+  currentPose = '',
 ): string | null {
   const candidates = available(clips).filter((clip) => clip.clip_id !== currentClipId);
   if (candidates.length === 0) {
     return available(clips).find((clip) => clip.clip_id === currentClipId)?.clip_id ?? null;
   }
   const preferred = candidates.filter((clip) => matchesHints(clip, hints));
-  const pool = preferred.length > 0 ? preferred : candidates;
+  const poseMatched = currentPose
+    ? candidates.filter((clip) => inPose(clip) === currentPose)
+    : [];
+  const pool = poseMatched.length > 0
+    ? poseMatched
+    : preferred.length > 0 ? preferred : candidates;
   const index = Math.min(pool.length - 1, Math.max(0, Math.floor(random() * pool.length)));
   return pool[index]?.clip_id ?? null;
 }
@@ -86,8 +107,9 @@ export function pickTransitionClip(
   clips: readonly PreviewClip[],
   currentClipId: string,
   random: () => number = Math.random,
+  currentPose = '',
 ): string | null {
-  return pickFrom(clips, currentClipId, TRANSITION_HINTS, random);
+  return pickFrom(clips, currentClipId, TRANSITION_HINTS, random, currentPose);
 }
 
 export function pickColdFieldClip(

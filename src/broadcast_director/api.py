@@ -6,11 +6,14 @@ env / provider_mode 由服务端写入，客户端若提供则以 422 信封拒�
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
+import sqlite3
 import threading
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -26,18 +29,67 @@ from shared_core.policy_config import assert_client_safe, server_snapshot
 from shared_core.policy_config import get as policy_get
 from shared_core.ref_data_registry import load_registry
 
-from . import bundle_importer, event_adapter, realism, rules, scene_registry, scheduler, selector, streamer
-from .compliance_gate import StateConflict, last_brake_identity
+from . import (
+    bundle_importer,
+    dyhub_bridge,
+    event_adapter,
+    rank_service,
+    realism,
+    rules,
+    scene_registry,
+    scheduler,
+    selector,
+    streamer,
+)
+from .audit import write_audit
+from .compliance_gate import SAFE, StateConflict, last_brake_identity
 from .envelope import envelope_err, envelope_ok
+from .obs_client import ObsUnavailable, set_product_info_text
 from .state import BState, build_default_state
 
 ROLE = Literal["operator", "gate"]
 SOURCE = Literal["console", "http", "gate", "watchdog",
                  "output_guard", "sensitive_topic"]
+
+
+def _apply_rank(state: Any, conn: sqlite3.Connection, evt: Any,
+                room_id: str, now_ms: int) -> tuple[dict, list[str]]:
+    """计分并产出待播放 cue；异常显式上抛，由 decide 转为可见降级。
+
+    只在 ingest 判定为首次事件后被调用，因此重放不会重复计分。
+    """
+    cfg = state.rank
+    if cfg is None or evt.value <= 0 or not evt.user_hash:
+        return {}, []
+    board = rank_service.load_board(conn, room_id, now_ms, cfg)
+    outcome = rank_service.apply_gift(
+        board, evt.user_hash, evt.value, now_ms, cfg)
+    rank_service.save_board(conn, room_id, outcome.board, now_ms)
+    by_clip = (state.indexes or {}).get("by_clip_id") or {}
+    clips = [cue.clip_id for cue in outcome.cues if cue.clip_id in by_clip]
+    missing = [cue.clip_id for cue in outcome.cues if cue.clip_id not in by_clip]
+    detail: dict[str, object] = {
+        "total_diamonds": outcome.total_diamonds,
+        "score_delta": outcome.score_delta,
+        "round_no": outcome.round_no,
+        "cues": [{"clip_id": cue.clip_id, "reason": cue.reason} for cue in outcome.cues],
+        "cues_missing_from_bundle": missing,
+    }
+    return detail, clips
 # audit_event.actor_source 上的 DDL CHECK：只有这六个值可以写入数据库。
 _LEGAL_ACTOR_SOURCES = frozenset({
     "console", "http", "gate", "watchdog", "output_guard", "sensitive_topic",
 })
+
+
+def ws_protocol_available() -> bool:
+    """uvicorn 的 /ws 升级需要服务端 WS 协议实现。
+
+    裸 uvicorn 只带 click/h11：缺库时握手返回 404，B 侧调度成功但
+    play/status/alert 一个都推不出去。/ready 必须把这种部署缺陷暴露出来。
+    """
+    return any(importlib.util.find_spec(name) is not None
+               for name in ("websockets", "wsproto"))
 
 
 class EventRequest(BaseModel):
@@ -55,6 +107,10 @@ class EventRequest(BaseModel):
     intent: str | None = None
     occurred_at_ms: int | None = None
     room_id: str | None = None
+    product_id: str | None = None
+    trigger_phrase: str | None = None
+    # 礼物钻石数；不进 EVT 幂等键，缺省 0（老客户端无需改动）。
+    value: int | None = None
 
 
 class BundleImportRequest(BaseModel):
@@ -315,6 +371,19 @@ def _brake(s: BState, req: Any, tid: str, action_kind: str,
     return envelope_ok(data, tid)
 
 
+async def _ensure_dyhub_webhook() -> None:
+    """启动时幂等注册 dyhub 回调；dyhub 可能晚于 B 就绪，故有界重试。"""
+    for _ in range(10):
+        if not dyhub_bridge.enabled():
+            return
+        ok, reason = await asyncio.to_thread(
+            dyhub_bridge.register_stream_callback, "",
+        )
+        if ok or "room id missing" in reason or "not configured" in reason:
+            return
+        await asyncio.sleep(2)
+
+
 def create_app(state: BState | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -349,14 +418,34 @@ def create_app(state: BState | None = None) -> FastAPI:
                 state.rules = rules.RuleLoader.from_json(rules_path)
             except (OSError, ValueError, rules.RuleError):
                 state.rules = None
+        state.rank = None
+        if bool(policy_get("rank_enabled", False, state.policy)):
+            rank_path = str(policy_get("rank_config", "", state.policy) or "").strip()
+            if not rank_path:
+                raise ValueError("rank_enabled requires rank_config")
+            config_dir = Path(str(policy_get("config_dir", "config", state.policy)))
+            resolved = (config_dir / rank_path).resolve()
+            if not resolved.is_relative_to(config_dir.resolve()):
+                raise ValueError("rank_config escapes config dir")
+            state.rank = rank_service.load_config(resolved)
         streamer.reset_runtime()
         # P0/D3：后台重连守护进程。每次 tick 读取 s.active，
         # 因此 bundle 导入/回滚无需重启应用即可生效。
         streamer.start_supervisor(state.bundles_dir, lambda: state.active)
         state.ready = True
+        webhook_task = (
+            asyncio.create_task(_ensure_dyhub_webhook())
+            if dyhub_bridge.enabled() else None
+        )
         try:
             yield
         finally:
+            if webhook_task is not None:
+                webhook_task.cancel()
+                try:
+                    await webhook_task
+                except asyncio.CancelledError:
+                    pass
             state.ready = False
             streamer.stop_supervisor()
             streamer.stop()
@@ -396,6 +485,8 @@ def create_app(state: BState | None = None) -> FastAPI:
         checks = probe(st(request).conn)   # 原样暴露；ffmpeg 门禁不变
         if not st(request).ready or not checks["ready"]:
             return envelope_err(503, "not ready", tid)
+        if not ws_protocol_available():
+            return envelope_err(503, "websocket protocol library missing", tid)
         return envelope_ok(checks, tid)
 
     @app.get("/api/status")
@@ -454,11 +545,12 @@ def create_app(state: BState | None = None) -> FastAPI:
             "latency_probe_present": lat is not None,
             "latency_samples": lat_samples,
             "latency_note": "mono_delta_ms telemetry only; non-negative; no SLA claim",
+            "rank_board": rank_service.load_board_for_status(
+                s.conn, str(policy_get("room_id", "default", s.policy))),
         }
         return envelope_ok(data, tid)
 
-    @app.post("/api/event")
-    def post_event(req: EventRequest, request: Request) -> Any:
+    def _handle_event(request: Request, req: EventRequest) -> Any:
         try:
             assert_client_safe(req.model_dump())          # ① env/provider_mode -> 422
         except ValueError as exc:
@@ -494,26 +586,119 @@ def create_app(state: BState | None = None) -> FastAPI:
             except (OSError, ValueError, IndexError_):
                 pass
 
+        def _overlay_product(product_id: str | None) -> dict:
+            if not product_id or s.gate.state == SAFE:
+                return {"attempted": False, "accepted": False, "reason": "skipped"}
+            info = load_registry()["lexicon"].get("product_db", {}).get(product_id, {})
+            if not info:
+                return {"attempted": False, "accepted": False, "reason": "unknown_product"}
+            text = f"{info.get('name') or product_id} {info.get('spec') or ''}".strip()
+            try:
+                receipt = set_product_info_text(text)
+                return {"attempted": True, "accepted": receipt.accepted, "detail": receipt.detail}
+            except ObsUnavailable as exc:
+                return {"attempted": True, "accepted": False, "reason": str(exc)}
+
+        def _record_decision_audit(evt: Any, reason: str | None,
+                                   action: str, event_id: str) -> None:
+            """无 play 帧的决策必须留审计，否则前端事件永远停在待调度。"""
+            source = str(req.source or "").strip()
+            actor_source = source if source in _LEGAL_ACTOR_SOURCES else "http"
+            write_audit(
+                s.conn,
+                event_id=event_id,
+                event_type="spot_check",
+                action=action,
+                actor="operator",
+                actor_role="operator",
+                actor_source=actor_source,
+                result="degrade",
+                reason=reason or "no matching clip",
+                request_ts_ms=evt.occurred_at_ms,
+                effective_ts_ms=wall_ms(),
+                latency_ms=max(0, wall_ms() - evt.occurred_at_ms),
+                trace_id=tid,
+                room_id=room_id,
+                target_clip_id=None,
+                bundle_version=(s.active or {}).get("bundle_version"),
+                before_json=None,
+                after_json=json.dumps({
+                    "product_id": getattr(evt, "product_id", None),
+                    "trigger_phrase": getattr(evt, "trigger_phrase", None),
+                    "reason": reason,
+                }, ensure_ascii=False, sort_keys=True),
+                action_kind="other",
+                policy_version="sku-clip-v1",
+                env=server_snapshot()["env"],
+            )
+
+        def _record_unmatched(evt: Any, reason: str | None) -> None:
+            _record_decision_audit(
+                evt, reason, "clip_unmatched",
+                f"unmatched-{evt.source}-{evt.dedup_id}")
+
+        def _record_throttled(evt: Any, reason: str | None) -> None:
+            _record_decision_audit(
+                evt, reason, "clip_throttled",
+                f"throttled-{evt.source}-{evt.dedup_id}")
+
+        def _record_rejected(evt: Any, reason: str | None) -> None:
+            _record_decision_audit(
+                evt, reason, "clip_rejected",
+                f"rejected-{evt.source}-{evt.dedup_id}")
+
+        def _record_ignored(evt: Any, reason: str | None) -> None:
+            _record_decision_audit(
+                evt, reason, "clip_ignored",
+                f"ignored-{evt.source}-{evt.dedup_id}")
+
+        def _record_degraded(evt: Any, reason: str | None) -> None:
+            _record_decision_audit(
+                evt, reason, "clip_degraded",
+                f"degraded-{evt.source}-{evt.dedup_id}")
+
         def decide(evt: Any) -> dict:
-            # ⑦ 仅首次：选择 -> 有界队列 -> play_event
+            # ⑦ 仅首次：计分 -> 选择 -> 有界队列 -> play_event
+            rank_detail: dict[str, object] = {}
+            rank_clips: list[str] = []
+            try:
+                rank_detail, rank_clips = _apply_rank(
+                    s, s.conn, evt, room_id, occurred)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                _record_degraded(evt, f"rank_board_error: {exc}")
+                return {"status": "degraded", "reason": f"rank_board_error: {exc}",
+                        "clips": [], "played": 0}
+            overlay = _overlay_product(getattr(evt, "product_id", None))
             realism_decision = None
             if s.realism is not None:
                 event_view = {
                     "kind": str(req.kind or ""), "text": str(req.text or ""),
-                    "value": 0.0, "user_hash": evt.user_hash or "",
+                    "value": float(evt.value), "user_hash": evt.user_hash or "",
                     "clip_id": "",
                 }
                 realism_decision = s.realism.decide(event_view)
                 if not realism_decision.accept:
+                    _record_ignored(evt, realism_decision.reason)
                     return {"status": "ignored", "reason": realism_decision.reason,
                             "clips": [], "played": 0,
                             "realism": {"reason": realism_decision.reason}}
 
             try:
-                picks = selector.pick_composed(evt, s.indexes, cooldown, recent)
+                picks, unmatched_reason = selector.pick_composed_with_reason(
+                    evt, s.indexes, cooldown, recent)
             except IndexError_ as exc:
+                # 整包拒绝必须留 audit：否则前端 dyhub 事件永远停在待调度。
+                _record_rejected(evt, str(exc))
                 return {"status": "rejected", "reason": str(exc), "clips": [],
-                        "played": 0, "selection": "whole_bundle_rejected"}
+                        "played": 0, "selection": "whole_bundle_rejected", "overlay": overlay}
+            if rank_clips:
+                picks = rank_clips + [c for c in picks if c not in rank_clips]
+            if not picks:
+                _record_unmatched(evt, unmatched_reason)
+                return {"status": "unmatched", "reason": unmatched_reason,
+                        "clips": [], "played": 0, "overlay": overlay,
+                        "product_id": getattr(evt, "product_id", None),
+                        "trigger_phrase": getattr(evt, "trigger_phrase", None)}
 
             # P3：规则命中作为候选（按优先级排序）暴露，
             # 并在选择器挑选之后交错插入；它们绝不绕过上方的
@@ -521,7 +706,8 @@ def create_app(state: BState | None = None) -> FastAPI:
             rule_hits: list[str] = []
             if s.rules is not None:
                 rule_hits = [m.clip_id for m in s.rules.match({
-                    "kind": str(req.kind or ""), "text": str(req.text or ""), "value": 0.0,
+                    "kind": str(req.kind or ""), "text": str(req.text or ""),
+                    "value": float(evt.value),
                 })]
                 ordered = [c for c in rule_hits if c in picks]
                 picks = ordered + [c for c in picks if c not in ordered]
@@ -538,21 +724,43 @@ def create_app(state: BState | None = None) -> FastAPI:
                 try:
                     prepared = scheduler.prepare(cid, s.indexes)
                     receipt = scheduler.switch(prepared, "composed")
-                    if receipt.accepted:
-                        scheduler.record_play(s.conn, room_id, cid,
-                                              prepared.ai_label_state, 0,
-                                              evt.occurred_at_ms)
-                        played += 1
-                        request.app.state.ws_hub.publish("play", {
-                            "clip_id": cid, "room_id": room_id,
-                            "event_id": evt.dedup_id, "played": played,
-                        })
+                    if not receipt.accepted:
+                        # 切换预算拒绝时既不发 play 帧也不排队：必须留审计，
+                        # 否则这条事件在前端永远停在待调度。
+                        _record_throttled(evt, receipt.detail)
+                        return {"status": "throttled", "reason": receipt.detail,
+                                "clips": picks[:played], "played": played, "overlay": overlay}
+
+                    # 先落库 play_event、发 WS，再尝试同步 OBS 媒体源。
+                    # OBS 未配置或切源失败不阻断本地派发，只记录 last_error。
+                    scheduler.record_play(s.conn, room_id, cid,
+                                          prepared.ai_label_state, 0,
+                                          evt.occurred_at_ms)
+                    played += 1
+                    request.app.state.ws_hub.publish("play", {
+                        "clip_id": cid, "room_id": room_id,
+                        "event_id": evt.dedup_id, "played": played,
+                    })
+
+                    # 尝试同步 OBS 媒体源；失败不改变本地派发结果
+                    try:
+                        obs_result = streamer.switch_clip(
+                            cid, s.bundles_dir, s.active, evt.dedup_id)
+                        if not obs_result.get("accepted"):
+                            # OBS 未配置或切源失败：记录错误，不阻断流程
+                            streamer.set_last_error(f"OBS switch failed: {obs_result.get('error')}")
+                    except Exception as exc:
+                        streamer.set_last_error(f"OBS switch error: {exc}")
+
                 except Exception as exc:
+                    _record_degraded(evt, str(exc))
                     return {"status": "degraded", "reason": str(exc),
                             "clips": picks, "played": played}
             result = {"status": "accepted", "clips": picks, "played": played,
                       "queued": len(picks), "room_id": room_id,
-                      "rule_hits": rule_hits}
+                      "rule_hits": rule_hits, "overlay": overlay}
+            if rank_detail:
+                result["rank"] = rank_detail
             if realism_decision is not None:
                 # delay_ms 只上报、不休眠：同步端点不得跨计时器
                 # 持有 SQLite 连接（线程安全）。
@@ -575,6 +783,40 @@ def create_app(state: BState | None = None) -> FastAPI:
             "source": evt.source,
             "dedup_id": evt.dedup_id,
         }, tid)
+
+    @app.post("/api/event")
+    def post_event(req: EventRequest, request: Request) -> Any:
+        return _handle_event(request, req)
+
+    @app.post("/api/dyhub/callback")
+    async def dyhub_callback(request: Request) -> Any:
+        if not dyhub_bridge.enabled():
+            return envelope_err(503, "dyhub integration disabled", uuid.uuid4().hex)
+        expected = dyhub_bridge.secret()
+        if not expected:
+            return envelope_err(422, "DYHUB_CALLBACK_SECRET is not configured", uuid.uuid4().hex)
+        raw = await request.body()
+        if not dyhub_bridge.verify_signature(
+            raw, request.headers.get("X-DyHub-Signature", ""), expected,
+        ):
+            return envelope_err(422, "invalid dyhub signature", uuid.uuid4().hex)
+        payload = dyhub_bridge.parse_payload(raw)
+        if payload is None:
+            return envelope_err(422, "invalid dyhub payload", uuid.uuid4().hex)
+        if dyhub_bridge.is_mirror(payload):
+            return envelope_ok({
+                "accepted": False, "mirror": True,
+                "reason": "loop prevention: mirrored event",
+            }, uuid.uuid4().hex)
+        fields = dyhub_bridge.to_event_fields(
+            payload, infer_intent=dyhub_bridge.infer_intent_enabled(),
+        )
+        if fields is None:
+            return envelope_ok({
+                "accepted": False, "skipped": True,
+                "reason": "unsupported dyhub event type",
+            }, uuid.uuid4().hex)
+        return _handle_event(request, EventRequest(**fields))
 
     @app.post("/api/bundle/import")
     def post_bundle_import(req: BundleImportRequest, request: Request) -> Any:
@@ -765,6 +1007,9 @@ def create_app(state: BState | None = None) -> FastAPI:
                                req.request_id or tid)
         if not result.get("accepted"):
             return envelope_err(422, result.get("error", "stream rejected"), tid)
+        linked, reason = dyhub_bridge.register_stream_callback(req.room_id or "")
+        result = dict(result)
+        result["dyhub"] = {"registered": linked, "reason": reason}
         return envelope_ok(result, tid)
 
     return app

@@ -7,6 +7,9 @@
 """
 from __future__ import annotations
 
+import sys
+import types
+
 import pytest
 
 from broadcast_director import dyhub_adapter, obs_client, streamer
@@ -70,6 +73,28 @@ def test_failover_primary_to_backup_then_baseline():
     st = fo.primary_recovered()
     assert st.active == "dyhub" and fo.should_play_baseline() is False
 
+
+def test_dyhub_run_zero_retry_wait_still_backs_off(monkeypatch):
+    """max_retry_wait=0 不得让断连退避变成零延迟忙循环（高 CPU 回归）。"""
+    def _fail_connect(*_args: object, **_kwargs: object) -> object:
+        raise ConnectionError("simulated disconnect")
+
+    monkeypatch.setitem(sys.modules, "websocket", types.SimpleNamespace(
+        create_connection=_fail_connect))
+    sleeps: list[float] = []
+    monkeypatch.setattr(dyhub_adapter, "time", types.SimpleNamespace(
+        sleep=lambda seconds: sleeps.append(seconds)))
+
+    calls = {"n": 0}
+
+    def _stop() -> bool:
+        calls["n"] += 1
+        return calls["n"] >= 2
+
+    dyhub_adapter.run(lambda _ev: True, stop=_stop, max_retry_wait=0)
+
+    assert sleeps, "disconnect must incur at least one backoff wait"
+    assert sleeps[0] >= dyhub_adapter._MIN_RETRY_WAIT_S
 
 
 @pytest.mark.parametrize("carrier", ["", "xmp"])
@@ -149,7 +174,8 @@ def test_vip_nickname_sets_text_input():
             calls.append((op, payload or {}))
             return obs_client.ObsReceipt(True, "ok")
 
-    director = obs_client.ObsDirector(client=_Spy())
+    # 显式传入单缓冲模式槽位，避免双缓冲验证
+    director = obs_client.ObsDirector(client=_Spy(), slots=("媒体", "媒体"))
     receipt = director.set_vip_nickname("尊贵的VIP", source="vip_text")
     assert receipt.accepted is True
     assert calls == [("SetInputSettings", {

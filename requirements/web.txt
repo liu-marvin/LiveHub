@@ -1,6 +1,8 @@
 -r base.txt
 fastapi==0.165.0
-uvicorn==0.54.0
-# Installed but NOT activated this round: they serve System B / console only.
+# B-core 8766 的 /ws 是真实 WebSocket 端点；裸 uvicorn 只带 click/h11，
+# 缺 WS 协议实现时握手返回 404，调度结果无法回传前端。必须用 standard extras。
+uvicorn[standard]==0.54.0
+# websocket-client 是 Python WS 客户端库，不能替代 uvicorn 的服务端协议实现。
 websocket-client==1.9.2
 requests==2.34.0

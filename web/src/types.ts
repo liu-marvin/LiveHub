@@ -1,5 +1,5 @@
 export type Mode = 'unconfigured' | 'live';
-export type View = 'A' | 'B' | 'audit' | 'alerts';
+export type View = 'A' | 'B' | 'audit' | 'alerts' | 'metrics' | 'dyhub';
 
 export interface Envelope<T> {
   code: number;
@@ -19,6 +19,12 @@ export interface StatusA {
   generation_mode: string;
   generation_available: boolean;
   scheduler_running: boolean;
+  product_catalog?: ProductInfo[];
+}
+
+export interface ProductInfo {
+  id: string;
+  name: string;
 }
 
 export interface StatusB {
@@ -45,6 +51,9 @@ export interface ModeSnapshot {
 export interface SceneParamsPayload {
   person_image?: string;
   product_image?: string;
+  host_intro?: string;
+  sku_csv?: string;
+  sku_id?: string;
   product_price?: string;
   promo_price?: string;
   product_intro?: string;
@@ -60,6 +69,14 @@ export interface SceneParamsPayload {
   package?: string;
   room_count?: number;
   suffix?: string;
+  product_id?: string;
+  clip_category?: string;
+  action?: string;
+  trigger_phrases?: string[];
+  has_variable_info?: boolean;
+  interruptible?: boolean;
+  in_pose?: string;
+  out_pose?: string;
 }
 
 export interface GeneratePayload {
@@ -86,6 +103,8 @@ export interface EventPayload {
   text?: string;
   intent?: string;
   room_id?: string;
+  product_id?: string;
+  trigger_phrase?: string;
 }
 
 export interface AuditRow {
@@ -113,10 +132,29 @@ export interface AlertRow {
 
 export interface PreviewClip {
   clip_id: string;
-  semantic?: { intent?: string; role?: string; topic?: string };
+  semantic?: {
+    intent?: string;
+    role?: string;
+    topic?: string;
+    clip_category?: string;
+    action?: string;
+    trigger_phrases?: string[];
+    has_variable_info?: boolean;
+    interruptible?: boolean;
+    in_pose?: string;
+    out_pose?: string;
+  };
   media?: string;
   response_key?: string;
   available: boolean;
+  product_id?: string;
+  clip_category?: string;
+  action?: string;
+  trigger_phrases?: string[];
+  has_variable_info?: boolean;
+  interruptible?: boolean;
+  in_pose?: string;
+  out_pose?: string;
 }
 
 export interface PreviewIndex {
@@ -162,4 +200,14 @@ export interface SceneSwitchResult {
   bundle_version: string | null;
   configured: boolean;
   events: SceneEventPreset[];
+}
+
+export interface ClipMetrics {
+  hit_count: number;
+  unmatched_count: number;
+  play_count: number;
+  limit: number;
+  top_clips: Array<{ clip_id: string; count: number }>;
+  top_unmatched_phrases: Array<{ trigger_phrase: string; count: number }>;
+  source: string;
 }

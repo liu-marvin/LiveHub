@@ -106,6 +106,14 @@ def _clip_entry(bundle_dir: Path, clip: dict) -> dict:
         "intent": semantic.get("intent"),
         "response_key": clip.get("response_key"),
         "ai_label_required": bool(clip.get("ai_label_required", False)),
+        "product_id": str(clip.get("product_id") or ""),
+        "clip_category": str(semantic.get("clip_category") or ""),
+        "action": str(semantic.get("action") or ""),
+        "trigger_phrases": list(semantic.get("trigger_phrases") or []),
+        "has_variable_info": bool(semantic.get("has_variable_info", False)),
+        "interruptible": bool(semantic.get("interruptible", False)),
+        "in_pose": str(semantic.get("in_pose") or ""),
+        "out_pose": str(semantic.get("out_pose") or ""),
     }
 
 

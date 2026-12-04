@@ -9,6 +9,9 @@ interface SceneForm {
   theme: string;
   person: string;
   product: string;
+  hostIntro: string;
+  skuCsv: string;
+  skuId: string;
   storeImage: string;
   count: number;
   productPrice: string;
@@ -25,9 +28,133 @@ interface SceneForm {
   package: string;
   roomCount: number;
   suffix: string;
+  productId: string;
+  clipCategory: string;
+  action: string;
+  triggerPhrases: string;
+  hasVariableInfo: boolean;
+  interruptible: boolean;
+  inPose: string;
+  outPose: string;
+  background: string;
 }
 
-type FieldKind = 'text' | 'textarea' | 'number' | 'image';
+interface CategoryOption {
+  value: string;
+  label: string;
+}
+
+const CATEGORY_LABELS: Record<string, string> = {
+  opening: '开场',
+  introduction: '讲解',
+  demonstration: '展示',
+  qa: '问答',
+  interaction: '互动',
+  transition: '转场',
+  marketing: '营销',
+  rhythm: '节奏',
+  fallback: '备用',
+};
+
+function categories(values: string[]): CategoryOption[] {
+  return values.map((value) => ({ value, label: CATEGORY_LABELS[value] ?? value }));
+}
+
+interface StrategyConfig {
+  showProduct: boolean;
+  categories: CategoryOption[];
+  actionPlaceholder: string;
+  triggerPlaceholder: string;
+  showPoses: boolean;
+  showVariableInfo: boolean;
+  showInterruptible: boolean;
+  hint: string;
+}
+
+const SCENE_STRATEGY: Record<SceneKey, StrategyConfig> = {
+  ecommerce: {
+    showProduct: true,
+    categories: [
+      { value: 'opening', label: '开场' },
+      { value: 'introduction', label: '商品讲解' },
+      { value: 'demonstration', label: '商品展示' },
+      { value: 'qa', label: '互动问答' },
+      { value: 'interaction', label: '自然动作' },
+      { value: 'transition', label: '过渡转场' },
+      { value: 'marketing', label: '商品营销' },
+      { value: 'rhythm', label: '节奏控制' },
+      { value: 'fallback', label: '异常备用' },
+    ],
+    actionPlaceholder: '例如 show_back / qa_size / idle',
+    triggerPlaceholder: '背后再看一下呗 / 显瘦吗 / 可以转身看看后面吗',
+    showPoses: true,
+    showVariableInfo: true,
+    showInterruptible: true,
+    hint: '带货切片按商品与话术环节标注；价格、库存、优惠等可变信息不得写入脚本。',
+  },
+  talent: {
+    showProduct: false,
+    categories: categories([
+      'opening', 'demonstration', 'interaction', 'transition', 'rhythm', 'fallback',
+    ]),
+    actionPlaceholder: '例如 sing / dance / costume_change / encore',
+    triggerPlaceholder: '点一首歌 / 跳段舞 / 换装 / 再来一段',
+    showPoses: true,
+    showVariableInfo: false,
+    showInterruptible: true,
+    hint: '才艺切片按节目环节与触发问法标注；音乐名填写在场景参数，不绑定商品。',
+  },
+  chitchat: {
+    showProduct: false,
+    categories: categories(['opening', 'interaction', 'qa', 'rhythm', 'fallback']),
+    actionPlaceholder: '例如 greet / comfort / follow_up',
+    triggerPlaceholder: '陪我聊聊 / 今天有点累 / 讲个故事',
+    showPoses: false,
+    showVariableInfo: false,
+    showInterruptible: true,
+    hint: '陪聊切片以情绪回应和追问为主，不绑定商品或可变信息。',
+  },
+  knowledge: {
+    showProduct: false,
+    categories: categories(['opening', 'introduction', 'demonstration', 'qa', 'transition']),
+    actionPlaceholder: '例如 explain / example / summarize',
+    triggerPlaceholder: '怎么入门 / 举个例子 / 再讲一遍',
+    showPoses: false,
+    showVariableInfo: false,
+    showInterruptible: false,
+    hint: '知识切片按讲解环节与知识点问答标注，避免高频打断。',
+  },
+  local: {
+    showProduct: false,
+    categories: categories(['opening', 'introduction', 'demonstration', 'qa', 'marketing']),
+    actionPlaceholder: '例如 show_store / show_package / route',
+    triggerPlaceholder: '地址在哪 / 有什么套餐 / 怎么走',
+    showPoses: false,
+    showVariableInfo: true,
+    showInterruptible: false,
+    hint: '本地生活切片可标注门店与套餐信息；套餐价格属于可变信息时不要写入脚本。',
+  },
+  matrix: {
+    showProduct: false,
+    categories: categories(['opening', 'interaction', 'rhythm', 'fallback']),
+    actionPlaceholder: '例如 identity / ice_break / loop',
+    triggerPlaceholder: '你是谁 / 今天聊什么 / 打个招呼',
+    showPoses: false,
+    showVariableInfo: false,
+    showInterruptible: false,
+    hint: '矩阵号切片强调统一身份与低延迟循环，不绑定单一商品。',
+  },
+};
+
+function allowedCategory(scene: SceneKey, value: string): string {
+  return SCENE_STRATEGY[scene].categories.some((item) => item.value === value) ? value : '';
+}
+
+function parseTriggerPhrases(raw: string): string[] {
+  return raw.split(/[\n,，]/).map((item) => item.trim()).filter((item) => item.length > 0).slice(0, 50);
+}
+
+type FieldKind = 'text' | 'textarea' | 'number' | 'image' | 'csv';
 
 interface FieldDef {
   key: keyof SceneForm;
@@ -48,13 +175,16 @@ const SCENES: { key: SceneKey; label: string }[] = [
 const SCENE_FIELDS: Record<SceneKey, FieldDef[]> = {
   ecommerce: [
     { key: 'person', label: '主播人物形象', kind: 'image' },
+    { key: 'hostIntro', label: '主播介绍', kind: 'textarea', placeholder: '输入主播身份、风格与专业背景等介绍信息' },
     { key: 'product', label: '商品图', kind: 'image' },
+    { key: 'skuCsv', label: '商品SKU文件（CSV）', kind: 'csv' },
     { key: 'productPrice', label: '商品价格', kind: 'text', placeholder: '例如：199 元' },
     { key: 'promoPrice', label: '促销价', kind: 'text', placeholder: '例如：129 元' },
     { key: 'productIntro', label: '商品介绍', kind: 'textarea', placeholder: '输入商品卖点与介绍' },
   ],
   talent: [
     { key: 'person', label: '主播形象', kind: 'image' },
+    { key: 'background', label: '背景', kind: 'image' },
     { key: 'music', label: '音乐（名称或 URL）', kind: 'text', placeholder: '例如：舞蹈曲名或 https://...' },
   ],
   chitchat: [
@@ -85,10 +215,14 @@ const SCENE_FIELDS: Record<SceneKey, FieldDef[]> = {
 
 function emptyForm(): SceneForm {
   return {
-    theme: '', person: '', product: '', storeImage: '', count: 2,
+    theme: '', person: '', product: '', hostIntro: '', skuCsv: '', skuId: '',
+    storeImage: '', count: 2,
     productPrice: '', promoPrice: '', productIntro: '', music: '',
     chatTopic: '', chatTone: '', courseTopic: '', keyPoints: '', depth: '',
     storeName: '', address: '', package: '', roomCount: 1, suffix: '',
+    productId: '', clipCategory: '', action: '', triggerPhrases: '',
+    hasVariableInfo: false, interruptible: false, inPose: '', outPose: '',
+    background: '',
   };
 }
 
@@ -101,7 +235,80 @@ function fileToDataUri(file: File): Promise<string> {
   });
 }
 
-export function ConsoleA() {
+function fileToText(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ''));
+    reader.onerror = () => reject(new Error(`读取 CSV 失败: ${file.name}`));
+    reader.readAsText(file, 'UTF-8');
+  });
+}
+
+interface SkuOption {
+  id: string;
+  name: string;
+}
+
+function normalizeHeader(value: string): string {
+  return value.trim().replace(/^\uFEFF/, '').toLowerCase().replace(/[\s_-]/g, '');
+}
+
+const SKU_CODE_HEADERS = ['sku编码', 'sku码', '商品编码', '货号', 'skuid', 'sku', 'skucode'];
+const SKU_NAME_HEADERS = ['商品名称', '商品名', '商品', '名称', 'name', 'title'];
+
+function parseCsvTable(text: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let quoted = false;
+  const source = text.replace(/^\uFEFF/, '');
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    if (quoted) {
+      if (ch === '"' && source[i + 1] === '"') {
+        cell += '"';
+        i += 1;
+      } else if (ch === '"') {
+        quoted = false;
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"' && cell === '') {
+      quoted = true;
+    } else if (ch === ',') {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\n') {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+    } else if (ch !== '\r') {
+      cell += ch;
+    }
+  }
+  if (cell !== '' || row.length > 0) {
+    row.push(cell);
+    rows.push(row);
+  }
+  return rows;
+}
+
+function parseSkuOptions(text: string): SkuOption[] {
+  const [headers = [], ...rows] = parseCsvTable(text);
+  const normalized = headers.map(normalizeHeader);
+  const codeIndex = SKU_CODE_HEADERS.map((h) => normalized.indexOf(h)).find((i) => i >= 0) ?? -1;
+  const nameIndex = SKU_NAME_HEADERS.map((h) => normalized.indexOf(h)).find((i) => i >= 0) ?? -1;
+  if (codeIndex < 0 && nameIndex < 0) return [];
+  return rows.filter((row) => row.some((cell) => cell.trim() !== '')).map((row, index) => {
+    const code = codeIndex >= 0 ? (row[codeIndex] ?? '').trim() : '';
+    const name = nameIndex >= 0 ? (row[nameIndex] ?? '').trim() : '';
+    const id = code || name || `row-${index + 1}`;
+    return { id, name: name || id };
+  });
+}
+
+export function ConsoleA({ onAssetsChanged }: { onAssetsChanged: () => void }) {
   const [status, setStatus] = useState<StatusA | null>(null);
   const [forms, setForms] = useState<Record<SceneKey, SceneForm>>(() => ({
     ecommerce: emptyForm(), talent: emptyForm(), chitchat: emptyForm(),
@@ -112,6 +319,8 @@ export function ConsoleA() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [result, setResult] = useState('');
+  const strategy = SCENE_STRATEGY[activeScene];
+  const sceneLabel = SCENES.find((scene) => scene.key === activeScene)?.label ?? activeScene;
 
   const refresh = async () => {
     try {
@@ -126,13 +335,14 @@ export function ConsoleA() {
     void refresh();
   }, []);
 
-  const run = async (action: () => Promise<unknown>) => {
+  const run = async (action: () => Promise<unknown>, onSuccess?: () => void) => {
     setBusy(true);
     setError('');
     setResult('');
     try {
       const data = await action();
       setResult(JSON.stringify(data, null, 2));
+      onSuccess?.();
       await refresh();
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : String(caught));
@@ -141,7 +351,7 @@ export function ConsoleA() {
     }
   };
 
-  const updateField = (key: keyof SceneForm, value: string | number) => {
+  const updateField = (key: keyof SceneForm, value: string | number | boolean) => {
     setForms((current) => ({
       ...current,
       [activeScene]: { ...current[activeScene], [key]: value },
@@ -153,6 +363,9 @@ export function ConsoleA() {
     const sceneParams: SceneParamsPayload = {
       person_image: form.person || undefined,
       product_image: form.product || undefined,
+      host_intro: form.hostIntro || undefined,
+      sku_csv: form.skuCsv || undefined,
+      sku_id: form.skuId || undefined,
       product_price: form.productPrice || undefined,
       promo_price: form.promoPrice || undefined,
       product_intro: form.productIntro || undefined,
@@ -168,6 +381,14 @@ export function ConsoleA() {
       package: form.package || undefined,
       room_count: form.roomCount || undefined,
       suffix: form.suffix || undefined,
+      product_id: form.productId || undefined,
+      clip_category: allowedCategory(activeScene, form.clipCategory) || undefined,
+      action: form.action || undefined,
+      trigger_phrases: parseTriggerPhrases(form.triggerPhrases),
+      has_variable_info: form.hasVariableInfo,
+      interruptible: form.interruptible,
+      in_pose: form.inPose || undefined,
+      out_pose: form.outPose || undefined,
     };
     const theme = form.theme || form.productIntro || form.chatTopic
       || form.courseTopic || form.storeName || '';
@@ -178,14 +399,14 @@ export function ConsoleA() {
       scene_params: sceneParams,
       request_id: `web-gen-${Date.now()}`,
     };
-    await run(() => post<unknown>('/api/generate', payload));
+    await run(() => post<unknown>('/api/generate', payload), onAssetsChanged);
   };
 
   return (
     <>
       <div className="page-head">
         <div>
-          <h1>内容工厂</h1>
+          <h1>切片工厂</h1>
           <p>批量生成切片、打包发布、调度与库存周转</p>
         </div>
         <button className="ghost" type="button" onClick={() => void refresh()}>刷新状态</button>
@@ -201,6 +422,77 @@ export function ConsoleA() {
         <Card title="生成后端">
           <Stat label="generation_mode" value={status?.generation_mode ?? '—'} />
         </Card>
+      </section>
+
+      <section className="card" style={{ marginBottom: 18 }}>
+        <h2>场景策略配置</h2>
+        <p className="hint">当前场景：{sceneLabel}。{strategy.hint}</p>
+        <div className="grid cols-2">
+          {strategy.showProduct ? (
+            <div className="field">
+              <label htmlFor="sku-product">商品</label>
+              <select id="sku-product" value={forms[activeScene].productId}
+                onChange={(e) => updateField('productId', e.target.value)}>
+                <option value="">请选择商品</option>
+                {(status?.product_catalog ?? []).map((item) => (
+                  <option key={item.id} value={item.id}>{item.name}（{item.id}）</option>
+                ))}
+              </select>
+            </div>
+          ) : null}
+          <div className="field">
+            <label htmlFor="sku-category">切片环节</label>
+            <select id="sku-category" value={forms[activeScene].clipCategory}
+              onChange={(e) => updateField('clipCategory', e.target.value)}>
+              <option value="">未分类</option>
+              {strategy.categories.map((item) => (
+                <option key={item.value} value={item.value}>{item.label}</option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="sku-action">策略动作</label>
+            <input id="sku-action" value={forms[activeScene].action}
+              placeholder={strategy.actionPlaceholder}
+              onChange={(e) => updateField('action', e.target.value)} />
+          </div>
+          {strategy.showPoses ? (
+            <div className="field">
+              <label htmlFor="sku-poses">衔接姿势</label>
+              <input id="sku-poses" value={forms[activeScene].inPose}
+                placeholder="入姿势"
+                onChange={(e) => updateField('inPose', e.target.value)} />
+              <input value={forms[activeScene].outPose} aria-label="出姿势"
+                placeholder="出姿势" style={{ marginTop: 6 }}
+                onChange={(e) => updateField('outPose', e.target.value)} />
+            </div>
+          ) : null}
+        </div>
+        <div className="field">
+          <label htmlFor="sku-triggers">触发问题（换行或逗号分隔）</label>
+          <textarea id="sku-triggers" rows={3} value={forms[activeScene].triggerPhrases}
+            placeholder={strategy.triggerPlaceholder}
+            onChange={(e) => updateField('triggerPhrases', e.target.value)} />
+        </div>
+        <div className="actions">
+          {strategy.showVariableInfo ? (
+            <label>
+              <input type="checkbox" checked={forms[activeScene].hasVariableInfo}
+                onChange={(e) => updateField('hasVariableInfo', e.target.checked)} />
+              含可变信息（价格/库存/优惠/倒计时）
+            </label>
+          ) : null}
+          {strategy.showInterruptible ? (
+            <label>
+              <input type="checkbox" checked={forms[activeScene].interruptible}
+                onChange={(e) => updateField('interruptible', e.target.checked)} />
+              允许高优先级弹幕打断
+            </label>
+          ) : null}
+        </div>
+        {strategy.showVariableInfo && forms[activeScene].hasVariableInfo ? (
+          <p className="error">含可变信息的切片会被合规门禁拒绝；请改用商品数据图层。</p>
+        ) : null}
       </section>
 
       <div className="grid cols-2">
@@ -233,6 +525,33 @@ export function ConsoleA() {
                         .then((uri) => updateField(def.key, uri))
                         .catch((caught: unknown) => setError(String(caught)));
                     }} />
+                  </div>
+                );
+              }
+              if (def.kind === 'csv') {
+                const options = parseSkuOptions(forms[activeScene].skuCsv);
+                return (
+                  <div className="field" key={def.key}>
+                    <label htmlFor={id}>{def.label}</label>
+                    <input id={id} type="file" accept=".csv,text/csv" onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      void fileToText(file).then((text) => {
+                        updateField('skuCsv', text);
+                        const parsed = parseSkuOptions(text);
+                        updateField('skuId', parsed.length === 1 ? parsed[0].id : '');
+                      }).catch((caught: unknown) => setError(String(caught)));
+                    }} />
+                    <p className="hint">需含：SKU编码、商品名称、商品介绍、商品卖点、功能说明、售后服务（UTF-8）。</p>
+                    {options.length > 0 ? (
+                      <select id="field-skuId" value={forms[activeScene].skuId}
+                        onChange={(e) => updateField('skuId', e.target.value)}>
+                        <option value="">选择要应用的 SKU</option>
+                        {options.map((option) => (
+                          <option key={option.id} value={option.id}>{option.name}（{option.id}）</option>
+                        ))}
+                      </select>
+                    ) : null}
                   </div>
                 );
               }

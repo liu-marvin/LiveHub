@@ -37,6 +37,7 @@ from .routes import (
     AUDIT_PATH,
     DEBUG_ACTIVE_BUNDLE_PATH,
     DEBUG_RATELIMIT_PATH,
+    METRICS_CLIPS_PATH,
 )
 
 DEFAULT_LIMIT = 50
@@ -288,6 +289,63 @@ def _debug_ratelimit(trace_id: str, policy: dict | None = None) -> LocalResult:
     )
 
 
+def _metrics_clips(query: dict[str, str], policy: dict | None,
+                   trace_id: str) -> LocalResult:
+    """只读聚合：命中、播放、未命中 Top 问法与切片使用分布。"""
+    parsed = _parse_common(query, trace_id)
+    if isinstance(parsed, LocalResult):
+        return parsed
+    limit, _cursor = parsed
+    path_b = policy_get("db_path_b", _DB_PATH_B, policy)
+    try:
+        conn = _readonly_conn(path_b, _DB_PATH_B)
+    except (sqlite3.Error, OSError) as exc:
+        return LocalResult(
+            503, envelope_payload(503, f"metrics DB unavailable: {exc}", None, trace_id)
+        )
+    try:
+        hit_count = int(conn.execute(
+            "SELECT COUNT(*) AS n FROM event_idem WHERE kind='EVT' "
+            "AND json_extract(decision_json, '$.status')='accepted'"
+        ).fetchone()["n"])
+        unmatched_count = int(conn.execute(
+            "SELECT COUNT(*) AS n FROM audit_event WHERE action='clip_unmatched'"
+        ).fetchone()["n"])
+        play_count = int(conn.execute(
+            "SELECT COUNT(*) AS n FROM play_event"
+        ).fetchone()["n"])
+        top_clips = _rows(conn, (
+            "SELECT clip_id, COUNT(*) AS n FROM play_event GROUP BY clip_id "
+            "ORDER BY n DESC, clip_id ASC LIMIT ?"
+        ), (limit,))
+        top_phrases = _rows(conn, (
+            "SELECT json_extract(after_json, '$.trigger_phrase') AS trigger_phrase, "
+            "COUNT(*) AS n FROM audit_event "
+            "WHERE action='clip_unmatched' AND after_json IS NOT NULL "
+            "AND json_extract(after_json, '$.trigger_phrase') IS NOT NULL "
+            "GROUP BY trigger_phrase ORDER BY n DESC, trigger_phrase ASC LIMIT ?"
+        ), (limit,))
+    except sqlite3.Error as exc:
+        return LocalResult(
+            503, envelope_payload(503, f"metrics query failed: {exc}", None, trace_id)
+        )
+    finally:
+        conn.close()
+    data = {
+        "hit_count": hit_count,
+        "unmatched_count": unmatched_count,
+        "play_count": play_count,
+        "limit": limit,
+        "top_clips": [{"clip_id": str(r["clip_id"]), "count": int(r["n"])} for r in top_clips],
+        "top_unmatched_phrases": [
+            {"trigger_phrase": str(r["trigger_phrase"]), "count": int(r["n"])}
+            for r in top_phrases
+        ],
+        "source": "readonly B library: event_idem / play_event / audit_event",
+    }
+    return LocalResult(200, envelope_payload(0, "ok", data, trace_id))
+
+
 def handle_local(
     path: str,
     query: dict[str, str],
@@ -300,6 +358,8 @@ def handle_local(
         return _audit(query, policy, trace_id)
     if path == ALERTS_PATH or path.startswith(ALERTS_PATH + "/"):
         return _alerts(query, policy, trace_id)
+    if path == METRICS_CLIPS_PATH:
+        return _metrics_clips(query, policy, trace_id)
     if path in (DEBUG_ACTIVE_BUNDLE_PATH, DEBUG_RATELIMIT_PATH):
         if _server_env() == "LIVE":
             return LocalResult(

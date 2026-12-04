@@ -1,4 +1,10 @@
 {
   "scene": "talent",
-  "presets": []
+  "presets": [
+    { "key": "enter", "label": "新用户进场", "text": "你好，刚进来", "intent": "greeting" },
+    { "key": "request", "label": "点歌点曲", "text": "能唱一首吗？", "intent": "feature" },
+    { "key": "applause", "label": "观众打赏", "text": "谢谢支持", "intent": "thanks" },
+    { "key": "repeat", "label": "再来一遍", "text": "再说一遍", "intent": "repeat" },
+    { "key": "chat", "label": "观众闲聊", "text": "最近怎么样", "intent": "general" }
+  ]
 }

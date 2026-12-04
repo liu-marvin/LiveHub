@@ -1,0 +1,15 @@
+{
+  "_comment": "本场礼物贡献（本地统计）计分规则。仅本地统计，不接平台赛事；clip_id 必须已在 ACTIVE bundle 内，否则只计分、不播放，并在决策回执 cues_missing_from_bundle 中可见。话术禁止：冲榜/上榜/登顶/反超/第一/打赏/充值/PK/赢/连胜。",
+  "scene": "ranking",
+  "display_label": "本场礼物贡献（本地统计）",
+  "round_seconds": 300,
+  "milestones": [99, 199, 6888, 20000],
+  "clip_map": {
+    "99": "rank_thanks_small",
+    "199": "rank_thanks_mid",
+    "6888": "rank_thanks_large",
+    "20000": "rank_thanks_vip"
+  },
+  "top3_clip": "rank_thanks_support",
+  "round_end_clip": "rank_round_summary"
+}

@@ -1,9 +1,16 @@
 import type { ReactNode } from 'react';
 
-export function Card({ title, children }: { title: string; children: ReactNode }) {
+export function Card({ title, badge, children }: {
+  title: string;
+  badge?: ReactNode;
+  children: ReactNode;
+}) {
   return (
     <section className="card">
-      <h2>{title}</h2>
+      <h2 className={badge === undefined ? undefined : 'card-title'}>
+        <span>{title}</span>
+        {badge === undefined ? null : <span className="card-badge">{badge}</span>}
+      </h2>
       {children}
     </section>
   );

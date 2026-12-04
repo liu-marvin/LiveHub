@@ -131,12 +131,17 @@ def feed_b_state(state: Any, dy_event: dict[str, Any],
     return event_adapter.ingest(state.conn, evt, decision_fn)
 
 
+_MIN_RETRY_WAIT_S = 0.1
+
+
 def run(on_event, *, stop=None, max_retry_wait: int = 30) -> dict[str, int]:
     """连接 DyHub WS 并把事件转发给 ``on_event(dict) -> bool``。
 
     事件被消费时 ``on_event`` 返回 True。断连时采用指数退避
     （2^retry，有上限）。``stop`` 是可选的可调用对象，返回
     True 时退出。返回 {received, forwarded, skipped}。
+    ``max_retry_wait`` 即使在测试中被设为 0，也强制保留
+    ``_MIN_RETRY_WAIT_S`` 的下限，避免断连时退避为零形成忙循环。
     """
     import websocket  # 惰性导入；仅在真正运行适配器时才需要
     url = os.environ.get("DYHUB_WS", "ws://127.0.0.1:8757/ws").strip()
@@ -188,7 +193,7 @@ def run(on_event, *, stop=None, max_retry_wait: int = 30) -> dict[str, int]:
                     stats["skipped"] += 1
         except Exception:
             retry += 1
-            wait = min(max_retry_wait, 2 ** retry)
+            wait = max(_MIN_RETRY_WAIT_S, min(max_retry_wait, 2 ** retry))
             if stop is None:
                 time.sleep(wait)
             else:

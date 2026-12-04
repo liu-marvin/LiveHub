@@ -36,10 +36,19 @@ class Script:
     # 现有的 Script(...) 关键字构造保持源码兼容。
     asset_refs: dict[str, str] = field(default_factory=dict)
     generation_mode: str = "rule_matrix"
+    # SKU 切片扩展：全部可选，旧 Script 构造保持兼容。
+    clip_category: str = ""
+    action: str = ""
+    trigger_phrases: tuple[str, ...] = ()
+    has_variable_info: bool = False
+    interruptible: bool = False
+    in_pose: str = ""
+    out_pose: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["product_numbers"] = list(self.product_numbers)
+        d["trigger_phrases"] = list(self.trigger_phrases)
         return d
 
 

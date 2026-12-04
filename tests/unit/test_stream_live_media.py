@@ -31,11 +31,13 @@ def _make_bundle(tmp_path: Path, clips: list[dict], version: str = "v-test") -> 
 
 
 class FakeObs:
+    """测试桩：兼容 RestrictedObsClient.query、FullObsClient.call 接口。"""
     def __init__(self, streaming: bool = False, service: bool = True) -> None:
         self.calls: list[tuple[str, dict]] = []
         self.streaming = streaming
         self.service = service
 
+    # --- RestrictedObsClient.query 接口 ---
     def query(self, op: str, payload: dict | None = None) -> dict:
         self.calls.append((op, dict(payload or {})))
         if op == "GetStreamServiceSettings":
@@ -43,8 +45,24 @@ class FakeObs:
                 {"server": "rtmp://live.example/app/key"} if self.service else {})}
         if op == "GetStreamStatus":
             return {"outputActive": self.streaming}
+        # ObsDirector 双缓冲验证查询
+        if op == "GetCurrentProgramScene":
+            return {"currentProgramSceneName": "AI_LIVE"}
+        if op == "GetSceneList":
+            return {"scenes": [{"sceneName": "AI_LIVE"}, {"sceneName": "SAFE"}]}
+        if op == "GetSceneItemList":
+            scene_name = (payload or {}).get("sceneName", "AI_LIVE")
+            return {"sceneItems": [
+                {"sourceName": "媒体-A", "sourceType": "OBS_SOURCE_TYPE_INPUT", "sceneItemEnabled": True},
+                {"sourceName": "媒体-B", "sourceType": "OBS_SOURCE_TYPE_INPUT", "sceneItemEnabled": True},
+            ]}
+        if op == "GetMediaInputStatus":
+            return {"mediaState": "OBS_MEDIA_STATE_PLAYING"}
+        if op == "GetInputSettings":
+            return {"inputSettings": {"local_file": "/fake/path.mp4"}}
         raise AssertionError(f"unexpected query: {op}")
 
+    # --- FullObsClient.call 接口：返回 ObsReceipt ---
     def call(self, op: str, payload: dict | None = None) -> obs_client.ObsReceipt:
         self.calls.append((op, dict(payload or {})))
         if op == "StartStream":
@@ -53,18 +71,63 @@ class FakeObs:
             self.streaming = False
         return obs_client.ObsReceipt(True, "ok")
 
+    # _send 写操作后调用
+    def invalidate_cache(self, op: str | None = None, payload: dict | None = None) -> None:
+        pass
+
+    # snapshot() 调用
+    def get_current_media_file(self, input_name: str = "媒体") -> str | None:
+        return "/fake/path.mp4"
+
+
+class FakeV5:
+    """测试桩：兼容 _V5.call 接口（返回原始 requestStatus 字典）。"""
+    def __init__(self, streaming: bool = False, service: bool = True, call_recorder: list | None = None) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self.streaming = streaming
+        self.service = service
+        self._call_recorder = call_recorder  # 共享调用记录
+
+    def call(self, op: str, payload: dict | None = None) -> dict:
+        call_record = (op, dict(payload or {}))
+        self.calls.append(call_record)
+        if self._call_recorder is not None:
+            self._call_recorder.append(call_record)
+        if op == "StartStream":
+            self.streaming = True
+        if op == "StopStream":
+            self.streaming = False
+        return {"requestStatus": {"result": 100}, "responseData": {}}
+
+    def invalidate_cache(self, op: str | None = None, payload: dict | None = None) -> None:
+        pass
+
 
 @pytest.fixture(autouse=True)
 def _clean_runtime(monkeypatch: pytest.MonkeyPatch):
     streamer.reset_runtime()
+    # 重置 ObsDirector 单例
+    streamer._DIRECTOR = None
     monkeypatch.setenv("OBS_WS_HOST", "127.0.0.1")
+    # 打桩 _V5 单例，避免真实连接进入 backoff
+    fake_v5 = FakeV5()
+    monkeypatch.setattr(obs_client, "_V5_CLIENT", fake_v5)
+    # 让 _v5() 返回我们的 fake_v5
+    monkeypatch.setattr(obs_client, "_v5", lambda: fake_v5)
     yield
     streamer.reset_runtime()
+    streamer._DIRECTOR = None
 
 
 def _install_fake(monkeypatch: pytest.MonkeyPatch, fake: FakeObs) -> None:
     monkeypatch.setattr(streamer, "_READ", fake)
     monkeypatch.setattr(streamer, "_WRITE", fake)
+    # ObsDirector 使用 obs_client._READ 进行验证，也需要打桩
+    monkeypatch.setattr(obs_client, "_READ", fake)
+    # ObsDirector.client (FullObsClient) 内部通过 _send -> _v5() 调用，使用 FakeV5 共享调用记录
+    fake_v5 = FakeV5(call_recorder=fake.calls)
+    monkeypatch.setattr(obs_client, "_V5_CLIENT", fake_v5)
+    monkeypatch.setattr(obs_client, "_v5", lambda: fake_v5)
 
 
 # ---------------------------------------------------------------- D1 -------
@@ -112,6 +175,12 @@ def test_clip_path_no_active_or_version(tmp_path):
 def test_play_writes_media_source_and_starts_obs_stream(tmp_path, monkeypatch):
     root = _make_bundle(tmp_path, [{"clip_id": "c1", "media": "clips/c1.mp4"}])
     (root / "clips" / "c1.mp4").write_bytes(b"mp4")
+    # 禁用双缓冲以兼容原测试断言（单缓冲模式）
+    # 需要打桩模块级常量，因为它们在导入时读取环境变量
+    monkeypatch.setattr(obs_client, "MEDIA_SOURCE_A", "媒体")
+    monkeypatch.setattr(obs_client, "MEDIA_SOURCE_B", "媒体")
+    monkeypatch.setenv("OBS_MEDIA_SOURCE_A", "媒体")
+    monkeypatch.setenv("OBS_MEDIA_SOURCE_B", "媒体")
     fake = FakeObs()
     _install_fake(monkeypatch, fake)
 
@@ -174,7 +243,10 @@ def test_manual_play_resets_restart_budget(tmp_path, monkeypatch):
 def test_play_without_obs_stream_service_fails_loud(tmp_path, monkeypatch):
     root = _make_bundle(tmp_path, [{"clip_id": "c1", "media": "clips/c1.mp4"}])
     (root / "clips" / "c1.mp4").write_bytes(b"mp4")
-    _install_fake(monkeypatch, FakeObs(service=False))
+    fake = FakeObs(service=False)
+    _install_fake(monkeypatch, fake)
+    # 清除缓存并重新加载（使用 service=False 的 fake）
+    streamer.refresh_stream_service_cache()
 
     result = streamer.play("c1", tmp_path, {"bundle_version": "v-test"}, "r6")
     assert result["accepted"] is False

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 
+from .content_contract import COMMON_CATEGORIES
 from .provider_ports import VerifyResult
 
 
@@ -16,7 +17,7 @@ class IndexError_(ValueError):
 
 
 def build_five_indexes(manifest: dict, taxonomy: dict | None = None) -> dict[str, dict]:
-    """返回 7 个索引：5 个主索引 + 2 个兼容索引。缺失 role 绝不会被静默处理。"""
+    """返回 5 个主索引 + 兼容索引 + 2 个 SKU 派生索引。缺失 role 绝不会被静默处理。"""
     clips = manifest.get("clips", [])
     by_intent: dict[str, list] = defaultdict(list)
     by_role: dict[str, list] = defaultdict(list)
@@ -25,6 +26,8 @@ def build_five_indexes(manifest: dict, taxonomy: dict | None = None) -> dict[str
     by_clip_id: dict[str, list] = defaultdict(list)
     by_keyword: dict[str, list] = defaultdict(list)
     by_kind: dict[str, list] = defaultdict(list)
+    by_product: dict[str, list] = defaultdict(list)
+    by_trigger_phrase: dict[str, list] = defaultdict(list)
 
     keywords: list[tuple[str, str]] = []
     if taxonomy:
@@ -52,6 +55,18 @@ def build_five_indexes(manifest: dict, taxonomy: dict | None = None) -> dict[str
             if kw in str(c.get("response_key", "")) or intent == sem["intent"]:
                 by_keyword[kw].append(cid)
 
+        product = (str(c.get("product_id") or "")
+                   or str(sem.get("product_id") or "")
+                   or str((sem.get("transcript") or {}).get("product") or ""))
+        category = str(sem.get("clip_category") or "")
+        bucket = "__common__" if category in COMMON_CATEGORIES or product in ("", "common", "general") else product
+        by_product[bucket].append(cid)
+        phrases = sem.get("trigger_phrases")
+        if isinstance(phrases, list):
+            for phrase in phrases:
+                if isinstance(phrase, str) and phrase.strip():
+                    by_trigger_phrase[phrase.strip()].append(cid)
+
     indexes = {
         "by_intent": dict(by_intent),
         "by_role": dict(by_role),
@@ -60,6 +75,8 @@ def build_five_indexes(manifest: dict, taxonomy: dict | None = None) -> dict[str
         "by_clip_id": dict(by_clip_id),
         "by_keyword": dict(by_keyword),
         "by_kind": dict(by_kind),
+        "by_product": dict(by_product),
+        "by_trigger_phrase": dict(by_trigger_phrase),
     }
     primary = ("by_intent", "by_role", "by_topic", "by_intent_role", "by_clip_id")
     if any(not indexes[k] for k in primary):

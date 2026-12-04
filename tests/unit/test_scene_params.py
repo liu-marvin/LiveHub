@@ -69,6 +69,63 @@ def test_empty_scene_params_keep_legacy_text() -> None:
     assert "今天给大家介绍夏季连衣裙" in without
 
 
+_SKU_CSV = (
+    "SKU编码,商品名称,商品价格,商品介绍,商品卖点,功能说明,售后服务\n"
+    "S1,保温杯,199 元,大容量保温,长效保温,一杯多用,7天无理由\n"
+)
+
+
+def test_host_intro_and_sku_csv_accepted_by_schema() -> None:
+    req = GenerationRequestModel(
+        theme="保温杯", scenes=["ecommerce"], count=1,
+        scene_params={"host_intro": "十年家电主播", "sku_csv": _SKU_CSV, "sku_id": "S1"},
+    )
+    assert req.scene_params is not None
+    assert req.scene_params.host_intro == "十年家电主播"
+    assert req.scene_params.sku_id == "S1"
+
+
+def test_materialise_request_parses_sku_csv_without_leaking_raw_text(tmp_path: Path) -> None:
+    req = GenerationRequestModel(
+        theme="保温杯", scenes=["ecommerce"], count=1,
+        scene_params={"sku_csv": _SKU_CSV, "sku_id": "S1",
+                      "product_price": "人工填写价格", "host_intro": "十年家电主播"},
+    )
+    out = _materialise_request(req, tmp_path / "inputs")
+    assert out.scene_params["host_intro"] == "十年家电主播"
+    assert out.scene_params["product_price"] == "人工填写价格"
+    assert out.scene_params["product_selling_points"] == "长效保温"
+    assert out.scene_params["product_features"] == "一杯多用"
+    assert out.scene_params["after_sales_service"] == "7天无理由"
+    assert "sku_csv" not in out.scene_params
+    assert out.scene_params["sku_id"] == "S1"
+
+
+def test_materialise_request_rejects_invalid_sku_csv(tmp_path: Path) -> None:
+    req = GenerationRequestModel(
+        theme="保温杯", scenes=["ecommerce"], count=1,
+        scene_params={"sku_csv": "SKU编码,商品名称\nS1,保温杯\n"},
+    )
+    with pytest.raises(ValueError, match="商品卖点"):
+        _materialise_request(req, tmp_path / "inputs")
+
+
+def test_host_intro_and_sku_fields_reach_script() -> None:
+    req = GenerationRequest(
+        theme="保温杯", scenes=["ecommerce"], count=1,
+        scene_params={"host_intro": "十年家电主播", "sku_name": "保温杯",
+                      "product_selling_points": "长效保温", "after_sales_service": "7天无理由"},
+    )
+    hint = _scene_param_hint("ecommerce", req)
+    assert "主播介绍十年家电主播" in hint
+    assert "卖点长效保温" in hint
+    assert "售后7天无理由" in hint
+    script = LocalGeneration().generate(req, "/tmp")[0]
+    assert "十年家电主播" in script.text
+    assert script.slot_values["scene_host_intro"] == "十年家电主播"
+    assert script.slot_values["scene_after_sales_service"] == "7天无理由"
+
+
 def test_build_scene_html_is_deterministic() -> None:
     job = OpenMotionJob(
         job_id="om-1", scene="ecommerce", title="保温杯", requirements="",

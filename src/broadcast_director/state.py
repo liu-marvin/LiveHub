@@ -36,6 +36,8 @@ class BState:
     # P3：可选的 realism / rules 引擎，启用时于应用启动时构建。
     realism: Any = None
     rules: Any = None
+    # 本场礼物贡献榜：由 policy.rank_enabled 决定是否启用。
+    rank: Any = None
 
 
 def build_default_state(db_path: str | Path | None = None,

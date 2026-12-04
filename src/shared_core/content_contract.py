@@ -23,6 +23,16 @@ REQUIRED_MEDIA = ("path", "codec", "width", "height", "fps", "duration_ms", "sha
 REQUIRED_SEMANTIC = ("clip_id", "kind", "transcript", "scene", "in_seam_ms", "out_seam_ms",
                      "tone", "expression", "intent", "role", "topic")
 ROLE_VALUES = frozenset({"ack", "core", "tail", "repeat", "single"})
+# SKU 切片扩展字段：全部可选，旧合同/manifest 不得因缺失而被拒绝。
+CLIP_CATEGORIES = frozenset({
+    "opening", "introduction", "demonstration", "qa", "interaction",
+    "transition", "marketing", "rhythm", "fallback",
+})
+COMMON_CATEGORIES = frozenset({
+    "opening", "interaction", "transition", "rhythm", "fallback",
+})
+OPTIONAL_STRING_FIELDS = ("clip_category", "action", "in_pose", "out_pose")
+OPTIONAL_BOOL_FIELDS = ("has_variable_info", "interruptible")
 
 
 @dataclass(frozen=True)
@@ -39,6 +49,29 @@ def _missing(d: dict, keys: tuple[str, ...], prefix: str = "") -> str | None:
     for k in keys:
         if k not in d or d[k] in (None, ""):
             return f"missing {prefix}{k}"
+    return None
+
+
+def _validate_optional_semantic(sem: dict) -> str | None:
+    """校验 SKU 扩展字段；字段缺失一律合法。"""
+    category = sem.get("clip_category")
+    if category is not None:
+        if not isinstance(category, str) or category not in CLIP_CATEGORIES:
+            return "semantic.clip_category invalid"
+    for key in OPTIONAL_STRING_FIELDS:
+        value = sem.get(key)
+        if value is not None and (not isinstance(value, str) or len(value) > 64):
+            return f"semantic.{key} must be str<=64"
+    for key in OPTIONAL_BOOL_FIELDS:
+        value = sem.get(key)
+        if value is not None and not isinstance(value, bool):
+            return f"semantic.{key} must be bool"
+    phrases = sem.get("trigger_phrases")
+    if phrases is not None:
+        if not isinstance(phrases, list) or len(phrases) > 50:
+            return "semantic.trigger_phrases must be list<=50"
+        if any(not isinstance(p, str) or len(p) > 128 for p in phrases):
+            return "semantic.trigger_phrases item must be str<=128"
     return None
 
 
@@ -92,6 +125,9 @@ def _validate_v2_impl(c: dict) -> Validated | Rejected:
     tr = sem["transcript"]
     if not isinstance(tr, dict) or not tr.get("speech") or not tr.get("product"):
         return Rejected("speech/product transcript missing")
+    optional_error = _validate_optional_semantic(sem)
+    if optional_error:
+        return Rejected(optional_error)
     if str(c["spec_profile"]).startswith("legacy-"):
         return Rejected("legacy profile: read-only, no new production")
 
@@ -163,6 +199,30 @@ def build_contract_v2(script: Script, media: MediaArtifact, review: dict,
                       produced_at_ms: int, kind: str = "speech",
                       scene: str = "default", license_id: str | None = None) -> dict:
     """从已审计的产物构造 v2 契约。"""
+    semantic = {
+        "clip_id": script.clip_id,
+        "kind": kind,
+        "transcript": {"speech": script.text, "product": script.product_id},
+        "scene": scene,
+        "in_seam_ms": media.seam_ms,
+        "out_seam_ms": media.seam_ms,
+        "tone": script.tone,
+        "expression": script.expression,
+        "intent": script.intent,
+        "role": script.role,
+        "topic": script.topic,
+        "response_key": f"{script.intent}_{script.role}",
+    }
+    extension = {
+        "clip_category": script.clip_category,
+        "action": script.action,
+        "trigger_phrases": list(script.trigger_phrases),
+        "has_variable_info": script.has_variable_info,
+        "interruptible": script.interruptible,
+        "in_pose": script.in_pose,
+        "out_pose": script.out_pose,
+    }
+    semantic.update({k: v for k, v in extension.items() if v not in ("", [], False, None)})
     return {
         "schema_version": SCHEMA_VERSION,
         "contract_id": f"{script.clip_id}@{SCHEMA_VERSION}",
@@ -182,20 +242,7 @@ def build_contract_v2(script: Script, media: MediaArtifact, review: dict,
                 "content_digest": payload.content_digest,
             },
         },
-        "semantic": {
-            "clip_id": script.clip_id,
-            "kind": kind,
-            "transcript": {"speech": script.text, "product": script.product_id},
-            "scene": scene,
-            "in_seam_ms": media.seam_ms,
-            "out_seam_ms": media.seam_ms,
-            "tone": script.tone,
-            "expression": script.expression,
-            "intent": script.intent,
-            "role": script.role,
-            "topic": script.topic,
-            "response_key": f"{script.intent}_{script.role}",
-        },
+        "semantic": semantic,
         "ref_versions_json": ref_versions_json(registry),
         "license": {
             "license_id": license_id or "self-owned",

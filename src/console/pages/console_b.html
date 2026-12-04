@@ -167,6 +167,38 @@
     </div>
   </section>
 
+  <!-- B: DyHub 事件接入（Webhook 回调 → 既有事件调度） -->
+  <section class="card" id="sec-dyhub">
+    <h2>DyHub 事件接入 <span class="hint">（Webhook 回调 → 既有事件调度）</span></h2>
+    <p class="hint">
+      调度结果<strong>不回写 dyhub</strong>，仍通过本页事件记录与 B 侧 <code>WS /ws</code> 的 <code>play</code> 消息展示。
+      事件 ID 由 dyhub 提供，B 侧沿用 <code>EVT</code> 幂等键，重放不会重复播放。
+      回调生效需 B-core 开启 <code>DYHUB_INTEGRATION_ENABLED</code> 并配置与 Webhook 一致的 <code>DYHUB_CALLBACK_SECRET</code>。
+    </p>
+    <div class="grid" style="margin-bottom:10px">
+      <label>直播间链接 <input id="dyhub-room-url" value="https://live.douyin.com/243662118740?from_search=true" size="42"></label>
+      <label>DyHub 地址 <input id="dyhub-base" value="http://127.0.0.1:8757" size="24"></label>
+      <label>回调地址 <input id="dyhub-callback" value="http://127.0.0.1:8766/api/dyhub/callback" size="38"></label>
+      <label>签名密钥 <input id="dyhub-secret" type="password" size="20" placeholder="运行时填写，不入库"></label>
+      <label>入站令牌 <input id="dyhub-inbound-token" type="password" size="20" placeholder="dyhub 入站鉴权"></label>
+    </div>
+    <div class="row">
+      <button class="act secondary" id="btn-dyhub-connect" type="button">连接直播间</button>
+      <button class="act secondary" id="btn-dyhub-inject" type="button">镜像事件到 dyhub</button>
+      <button class="act secondary" id="btn-dyhub-webhook" type="button">注册 Webhook</button>
+      <button class="act secondary" id="btn-dyhub-webhooks" type="button">查看 Webhook</button>
+      <button class="act" id="btn-dyhub-feed" type="button">订阅调度结果</button>
+      <span id="dyhub-state" class="state-strip"></span>
+    </div>
+    <pre id="dyhub-result" class="hint" style="white-space:pre-wrap"></pre>
+    <div class="log-wrap">
+      <table>
+        <thead><tr><th>时间</th><th>来源</th><th>事件 ID</th><th>调度结果</th><th>命中切片</th></tr></thead>
+        <tbody id="dyhub-log"><tr><td colspan="5">暂无 dyhub 事件记录</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
   <!-- B: 本地真实 mp4 播放预览 + /api/recover -->
   <section class="card" id="sec-safe">
     <h2>安全态预览与恢复</h2>
@@ -210,6 +242,7 @@
     <p class="hint">
       用 ffmpeg 将选中切片循环推到 RTMP（如抖音直播推流地址）；未配置 RTMP 或媒体文件缺失时 play() 直接拒绝。
       RTMP 地址仅存于进程内存、快照中脱敏，不落库。配置不修改配置文件。
+      <br>状态行显示：<strong>导演台计划</strong>（调度器决定的切片）vs <strong>OBS 实际</strong>（媒体源当前加载的文件）；出现 ⚠️ 漂移 表示两者不一致，可点「强制同步」修正。
     </p>
     <div class="row" style="margin-bottom:10px">
       <span>当前</span><span id="stream-state" class="state-strip"></span>
@@ -222,6 +255,7 @@
       <label>切片 ID <input id="stream-clip" value="" size="24" placeholder="留空=最近播放的切片"></label>
       <button class="act" id="btn-stream-play" type="button">开始推流</button>
       <button class="act secondary" id="btn-stream-stop" type="button">停止推流</button>
+      <button class="act secondary" id="btn-stream-sync" type="button">强制同步 OBS</button>
       <span id="stream-action-state" class="state-strip"></span>
     </div>
     <pre id="stream-result" class="hint" style="white-space:pre-wrap"></pre>

@@ -726,8 +726,12 @@
     if (!box) return;
     var mode = data && data.mode ? data.mode : "?";
     var live = mode === "live";
+    var planned = data.current_clip || "-";
+    var actual = data.obs_media_file ? data.obs_media_file.split("/").pop().replace(".mp4", "") : "-";
+    var drift = (planned !== "-" && actual !== "-" && planned !== actual) ? " ⚠️ 漂移" : "";
     var txt = "模式=" + mode + " · " + (data.streaming ? "推流中" : "未推流") +
-      " · 当前切片=" + (data.current_clip || "-") +
+      " · 导演台计划=" + planned +
+      " · OBS实际=" + actual + drift +
       " · RTMP=" + (data.rtmp_configured ? (data.rtmp_endpoint_redacted || "已配置") : "未配置");
     box.innerHTML = badge(live ? "live" : "unconfigured") + " <span class='hint'>" + esc(txt) + "</span>";
     var urlInput = document.getElementById("stream-rtmp");
@@ -803,6 +807,241 @@
     }
   }
 
+  async function streamSync() {
+    var stateEl = document.getElementById("stream-action-state");
+    var clipEl = document.getElementById("stream-clip");
+    var clipId = (clipEl && clipEl.value || "").trim();
+    if (!clipId) {
+      // 无手动指定时，用导演台当前计划的切片
+      clipId = LAST_MODE && LAST_MODE.current_clip ? LAST_MODE.current_clip : "";
+    }
+    if (!clipId) {
+      setState(stateEl, "error", "无可同步切片：未指定 clip_id 且导演台无当前切片");
+      return;
+    }
+    setState(stateEl, "load", "强制同步 OBS → " + clipId + "…");
+    try {
+      clearError();
+      var out = await api("/api/stream/play", {
+        method: "POST", body: { clip_id: clipId, request_id: intent("stream_sync") }
+      });
+      setState(stateEl, "ok", "已强制同步 OBS → " + clipId);
+      document.getElementById("stream-result").textContent = JSON.stringify(out.data, null, 2);
+      loadMode();
+    } catch (err) {
+      setState(stateEl, "error", err.message);
+      showError(err);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Profile B: dyhub webhook integration (opt-in). The browser talks to dyhub
+  // 8757 directly (CORS is enabled there); scheduling results stay on B side.
+  // -------------------------------------------------------------------------
+  var DYHUB_FEED = [];
+  var dyhubWs = null;
+
+  function dyhubBase() {
+    var el = document.getElementById("dyhub-base");
+    return (el && el.value.trim().replace(/\/$/, "")) || "http://127.0.0.1:8757";
+  }
+
+  function dyhubRoomId() {
+    var el = document.getElementById("dyhub-room-url");
+    var raw = (el && el.value.trim()) || "";
+    var fromUrl = raw.match(/live\.douyin\.com\/(\d+)/);
+    return fromUrl ? fromUrl[1] : raw.replace(/\D/g, "");
+  }
+
+  async function dyhubFetch(path, options) {
+    var opts = Object.assign({}, options || {});
+    opts.headers = Object.assign({ Accept: "application/json" }, opts.headers || {});
+    if (opts.body && typeof opts.body === "object") {
+      opts.body = JSON.stringify(opts.body);
+      opts.headers["Content-Type"] = "application/json";
+    }
+    var res = await fetch(dyhubBase() + path, opts);
+    var body = null;
+    try { body = await res.json(); } catch (_) { body = null; }
+    if (!res.ok || !body || body.error || body.ok === false) {
+      throw new Error((body && body.error) || res.statusText || "dyhub request failed");
+    }
+    return body;
+  }
+
+  function dyhubState(state, note) {
+    setState(document.getElementById("dyhub-state"), state, note);
+  }
+
+  function dyhubResult(value) {
+    var el = document.getElementById("dyhub-result");
+    if (el) el.textContent = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  }
+
+  function renderDyhubLog() {
+    var tbody = document.getElementById("dyhub-log");
+    if (!tbody) return;
+    tbody.innerHTML = DYHUB_FEED.length
+      ? DYHUB_FEED.map(function (r) {
+          return "<tr><td>" + esc(r.time) + "</td><td>" + esc(r.source) +
+            "</td><td class='idem'>" + esc(r.id) + "</td><td>" +
+            badge(r.ok ? "ok" : "error") + " " + esc(r.status) +
+            "</td><td>" + esc(r.clips) + "</td></tr>";
+        }).join("")
+      : '<tr><td colspan="5">' + badge("empty") + " 暂无 dyhub 事件记录</td></tr>";
+  }
+
+  function appendDyhubLog(source, id, status, clips, ok) {
+    DYHUB_FEED.unshift({
+      time: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+      source: source, id: id, status: status, clips: clips, ok: ok
+    });
+    DYHUB_FEED = DYHUB_FEED.slice(0, 8);
+    renderDyhubLog();
+  }
+
+  async function connectDyhubRoom() {
+    var rid = dyhubRoomId();
+    var urlEl = document.getElementById("dyhub-room-url");
+    if (!rid) {
+      dyhubState("error", "直播间链接未解析出房间号");
+      return;
+    }
+    try {
+      clearError();
+      dyhubState("load", "连接 dyhub 房间 " + rid);
+      var out = await dyhubFetch("/api/rooms/connect", {
+        method: "POST", body: { roomId: (urlEl && urlEl.value.trim()) || rid }
+      });
+      dyhubState("ok", "房间已连接（需 dyhub 已配置登录账号）");
+      dyhubResult(out);
+    } catch (err) {
+      dyhubState("error", err.message);
+      dyhubResult("");
+      showError(err);
+    }
+  }
+
+  async function injectDyhubEvent() {
+    var rid = dyhubRoomId();
+    var tokenEl = document.getElementById("dyhub-inbound-token");
+    var token = (tokenEl && tokenEl.value.trim()) || "";
+    if (!rid || !token) {
+      dyhubState("error", "房间号 / 入站令牌必填");
+      return;
+    }
+    var cryptoObj = window.crypto || {};
+    var eid = "livehub-" + (cryptoObj.randomUUID
+      ? cryptoObj.randomUUID() : String(Date.now()));
+    var body = {
+      id: eid, roomId: rid, platform: "livehub", type: "chat",
+      ts: Date.now(), receivedAt: Date.now(),
+      rawMethod: "livehub.mirror",
+      user: { id: "console", nickname: "console" },
+      data: { content: "来自控制台的镜像事件" }
+    };
+    try {
+      clearError();
+      dyhubState("load", "镜像事件到 dyhub");
+      var out = await dyhubFetch("/api/events", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + token },
+        body: body
+      });
+      dyhubState("ok", "已送入 dyhub；防环标记使 B 侧不调度");
+      dyhubResult({
+        ok: out.ok, published: out.published, duplicate: out.duplicate,
+        id: eid, room_id: rid
+      });
+      appendDyhubLog("livehub", eid, "mirrored", "-", true);
+    } catch (err) {
+      dyhubState("error", err.message);
+      dyhubResult("");
+      showError(err);
+    }
+  }
+
+  async function registerDyhubWebhook() {
+    var rid = dyhubRoomId();
+    var secretEl = document.getElementById("dyhub-secret");
+    var cbEl = document.getElementById("dyhub-callback");
+    var secret = (secretEl && secretEl.value.trim()) || "";
+    var callback = (cbEl && cbEl.value.trim()) || "";
+    if (!rid || !callback || !secret) {
+      dyhubState("error", "房间号 / 回调地址 / 签名密钥必填");
+      return;
+    }
+    var types = "chat,gift,member,like,follow";
+    try {
+      clearError();
+      dyhubState("load", "注册 dyhub Webhook");
+      var out = await dyhubFetch("/api/webhooks", {
+        method: "POST",
+        body: { roomId: rid, url: callback, secret: secret, types: types.split(",") }
+      });
+      dyhubState("ok", "Webhook 已注册；密钥不回显、不入库");
+      dyhubResult({
+        ok: out.ok,
+        webhook_id: out.webhook && out.webhook.id,
+        connecting: out.connecting,
+        room_id: rid,
+        types: types
+      });
+      secretEl.value = "";
+    } catch (err) {
+      dyhubState("error", err.message);
+      dyhubResult("");
+      showError(err);
+    }
+  }
+
+  async function listDyhubWebhooks() {
+    try {
+      clearError();
+      var out = await dyhubFetch("/api/webhooks");
+      dyhubState("ok", "已加载 Webhook 列表");
+      dyhubResult(out.webhooks || []);
+    } catch (err) {
+      dyhubState("error", err.message);
+      dyhubResult("");
+      showError(err);
+    }
+  }
+
+  function toggleDyhubFeed() {
+    var btn = document.getElementById("btn-dyhub-feed");
+    if (dyhubWs) {
+      dyhubWs.close();
+      dyhubWs = null;
+      if (btn) btn.textContent = "订阅调度结果";
+      dyhubState("empty", "已停止订阅");
+      return;
+    }
+    var proto = location.protocol === "https:" ? "wss" : "ws";
+    var url = proto + "://" + location.hostname + ":8766/ws";
+    try {
+      dyhubWs = new WebSocket(url);
+      if (btn) btn.textContent = "停止订阅";
+      dyhubState("load", "订阅 B 侧调度结果");
+      dyhubWs.onopen = function () { dyhubState("ok", "已连接 B 侧 WS"); };
+      dyhubWs.onmessage = function (e) {
+        var msg;
+        try { msg = JSON.parse(e.data); } catch (_) { return; }
+        if (!msg || msg.kind !== "play") return;
+        var d = msg.data || {};
+        appendDyhubLog("dyhub", d.event_id || "-", "play", d.clip_id || "-", true);
+      };
+      dyhubWs.onerror = function () { dyhubState("error", "WS 连接失败"); };
+      dyhubWs.onclose = function () {
+        dyhubWs = null;
+        if (btn) btn.textContent = "订阅调度结果";
+      };
+    } catch (err) {
+      dyhubState("error", err.message);
+      showError(err);
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Bootstrap.
   // ---------------------------------------------------------------------------
@@ -854,10 +1093,27 @@
       bind("btn-mode-live", function () { setMode("live"); });
       bind("btn-stream-play", streamPlay);
       bind("btn-stream-stop", streamStop);
+      bind("btn-stream-sync", streamSync);
+      bind("btn-dyhub-connect", connectDyhubRoom);
+      bind("btn-dyhub-inject", injectDyhubEvent);
+      bind("btn-dyhub-webhook", registerDyhubWebhook);
+      bind("btn-dyhub-webhooks", listDyhubWebhooks);
+      bind("btn-dyhub-feed", toggleDyhubFeed);
+      if (location.hostname !== "127.0.0.1" && location.hostname !== "localhost") {
+        var dyhubBaseEl = document.getElementById("dyhub-base");
+        if (dyhubBaseEl) {
+          dyhubBaseEl.value = location.protocol + "//" + location.hostname + ":8757";
+        }
+        var dyhubCbEl = document.getElementById("dyhub-callback");
+        if (dyhubCbEl) {
+          dyhubCbEl.value = location.protocol + "//" + location.hostname + ":8766/api/dyhub/callback";
+        }
+      }
       loadStatusB();
       loadAlerts();
       loadPreviewClips();
       renderEventLog();
+      renderDyhubLog();
     }
     loadMode();   // shared: A and B header both reflect the real runtime mode
     loadAudit();

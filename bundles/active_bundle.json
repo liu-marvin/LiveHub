@@ -1,8 +1,8 @@
 {
-  "activated_at_ms": 1795954646300,
-  "bundle_version": "v-BND05b48-426ae8d4e7cf",
-  "content_sha256": "b00efc626de3191e9d57334463d25c7824b40da163af6a5e5ab12bfe64b70947",
-  "env": "DRY_RUN",
-  "prev_version": "v-gen746e9-c351b4ba2774",
+  "activated_at_ms": 1796293733683,
+  "bundle_version": "v-talentda-aab9cdd5684e",
+  "content_sha256": "5ad6c721f2d6bd72d667d247627ffbebc611f01e9c3e7b2b608f8d4e2f6f6d62",
+  "env": "LIVE",
+  "prev_version": "v-BND05b48-426ae8d4e7cf",
   "state": "active"
 }

@@ -11,7 +11,7 @@
     {
       "key": "talent",
       "label": "才艺直播",
-      "bundle_version": null,
+      "bundle_version": "v-talentda-aab9cdd5684e",
       "event_library": "scene_events/talent.json"
     },
     {

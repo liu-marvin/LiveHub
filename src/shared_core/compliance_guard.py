@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass, field
 
 _NUMBER_RE = re.compile(r"\d+")
+_VARIABLE_TERMS = ("现货", "库存", "优惠", "倒计时", "限时", "价格", "促销价")
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,17 @@ def _number_mismatch(clip: dict, product_db: dict) -> tuple[str, str] | None:
     return None
 
 
+def _variable_info_hit(clip: dict) -> str | None:
+    """可变信息不得烤进口播；显式标记或文本命中都拒绝。"""
+    if clip.get("has_variable_info") is True:
+        return "marked"
+    text = str(clip.get("text", ""))
+    for term in _VARIABLE_TERMS:
+        if term in text:
+            return term
+    return None
+
+
 def compliance_check(clip: dict, lexicon: dict | None = None,
                      registry: dict | None = None, wall_ms: int = 0) -> ReviewResult:
     """clip: {text, product_id, product_numbers}。返回通过结果 + 审核标记。
@@ -79,6 +91,9 @@ def compliance_check(clip: dict, lexicon: dict | None = None,
     hit = _number_mismatch(clip, product_db)
     if hit:
         return ReviewResult(False, f"product_number_consistency:{hit[0]}", {})
+    variable = _variable_info_hit(clip)
+    if variable:
+        return ReviewResult(False, f"variable_info:baked_into_script:{variable}", {})
 
     return ReviewResult(True, None, {
         "lexicon_version": version,

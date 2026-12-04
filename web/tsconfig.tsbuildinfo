@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/main.tsx","./src/types.ts","./src/components/shell.tsx","./src/components/ui.tsx","./src/lib/api.ts","./src/pages/auditpage.tsx","./src/pages/consolea.tsx","./src/pages/consoleb.tsx","./src/pages/playback.ts"],"version":"5.7.3"}
+{"root":["./src/app.tsx","./src/main.tsx","./src/types.ts","./src/components/shell.tsx","./src/components/ui.tsx","./src/lib/api.ts","./src/pages/auditpage.tsx","./src/pages/consolea.tsx","./src/pages/consoleb.tsx","./src/pages/dyhubpage.tsx","./src/pages/playback.ts"],"version":"5.7.3"}

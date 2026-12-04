@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, get, post } from '../lib/api';
 import type {
   EventPayload,
@@ -15,23 +15,132 @@ import type {
 import { Card, ErrorText, Stat } from '../components/ui';
 import {
   enqueuePending,
+  outPose,
   parsePlaybackFrame,
   pickColdFieldClip,
   pickTransitionClip,
   shouldTriggerColdField,
 } from './playback';
 
-const FADE_MS = 180;
 const COLD_FIELD_TIMEOUT_MS = 45_000;
+const COMMON_CATEGORY_KEYS = new Set([
+  'opening', 'interaction', 'transition', 'rhythm', 'fallback',
+]);
+
+function filterBySku(clips: PreviewClip[], sku: string): PreviewClip[] {
+  if (!sku) return clips;
+  return clips.filter((clip) => (
+    !clip.product_id || clip.product_id === sku || COMMON_CATEGORY_KEYS.has(clip.clip_category ?? '')
+  ));
+}
 
 interface EventDecision {
   clips?: string[];
   played?: number;
   status?: string;
+  reason?: string | null;
+  product_id?: string | null;
+  trigger_phrase?: string | null;
+  overlay?: { attempted?: boolean; accepted?: boolean; reason?: string };
 }
 
 interface EventResult {
   decision?: EventDecision;
+}
+
+type TimelineStatus = 'pending' | 'unmatched' | 'throttled' | 'queued' | 'playing' | 'played';
+
+interface LiveInteractionItem {
+  id: string;
+  kind: string;
+  user: string;
+  text: string;
+  at: number;
+  source: string;
+  scheduled: string;
+  note: string;
+  status: TimelineStatus;
+}
+
+interface AuditResultRow {
+  audit_id: number;
+  event_id: string;
+  action: string;
+}
+
+const TIMELINE_STATUS_LABEL: Record<TimelineStatus, string> = {
+  pending: '待调度',
+  unmatched: '未命中规则',
+  throttled: '切换限流',
+  queued: '待播放队列',
+  playing: '播放中',
+  played: '已播完',
+};
+
+const TIMELINE_STATUS_FILTERS: ReadonlyArray<{ value: TimelineStatus; label: string }> = [
+  { value: 'pending', label: '待调度' },
+  { value: 'unmatched', label: '未命中规则' },
+  { value: 'throttled', label: '切换限流' },
+  { value: 'queued', label: '待播放队列' },
+  { value: 'playing', label: '播放中' },
+  { value: 'played', label: '已播完' },
+];
+
+const KIND_LABEL: Record<string, string> = {
+  chat: '弹幕',
+  enter: '进场',
+  member: '进场',
+  follow: '关注',
+  like: '点赞',
+  gift: '礼物',
+  timer: '冷场',
+};
+
+const FAILED_DECISIONS = new Set([
+  'unmatched', 'ignored', 'rejected', 'degraded', 'throttled',
+]);
+
+function timelineKind(kind: string): string {
+  return KIND_LABEL[kind] ?? kind;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readString(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function roomToken(raw: string): string {
+  const fromUrl = raw.match(/live\.douyin\.com\/(\d+)/);
+  return fromUrl ? fromUrl[1] : raw.replace(/\D/g, '');
+}
+
+function dyhubUser(ev: Record<string, unknown>): string {
+  const user = isRecord(ev['user']) ? ev['user'] : {};
+  return readString(user['nickname']) || readString(user['id']) || '用户';
+}
+
+function dyhubText(ev: Record<string, unknown>): string {
+  const data = isRecord(ev['data']) ? ev['data'] : {};
+  const kind = readString(ev['type']);
+  if (kind === 'chat') {
+    const direct = readString(data['content']);
+    if (direct) return direct;
+    const parts = Array.isArray(data['parts']) ? data['parts'] : [];
+    return parts.map((part) => isRecord(part) ? readString(part['text']) : '').join('');
+  }
+  if (kind === 'gift') {
+    const name = readString(data['giftName']) || '礼物';
+    const rawCount = data['repeatCount'];
+    const count = typeof rawCount === 'number' && rawCount > 0 ? Math.floor(rawCount) : 1;
+    return `${name}x${count}`;
+  }
+  if (kind === 'member') return `${dyhubUser(ev)} 来了`;
+  if (kind === 'follow') return `${dyhubUser(ev)} 关注了直播间`;
+  if (kind === 'like') return '点赞';
+  return '';
 }
 
 interface StreamResult {
@@ -40,10 +149,64 @@ interface StreamResult {
   source?: string;
   scene?: string;
   rtmp_endpoint_redacted?: string;
+  dyhub?: { registered?: boolean; reason?: string };
   error?: string;
 }
 
-export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
+interface DyhubWebhookTarget {
+  id: string;
+  roomId: string;
+  url: string;
+}
+
+interface DyhubWebhookList {
+  webhooks?: DyhubWebhookTarget[];
+}
+
+interface DyhubRoomInfo {
+  roomId: string;
+  status: string;
+}
+
+interface DyhubRoomList {
+  rooms?: DyhubRoomInfo[];
+}
+
+async function dyhubRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  const base = `${window.location.protocol}//${window.location.hostname}:8757`;
+  const response = await fetch(`${base}${path}`, {
+    ...init,
+    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+  });
+  const payload: unknown = await response.json().catch(() => ({}));
+  const record: Record<string, unknown> = typeof payload === 'object' && payload !== null
+    ? payload as Record<string, unknown>
+    : {};
+  if (!response.ok || typeof record['error'] === 'string') {
+    const message = typeof record['error'] === 'string'
+      ? record['error'] : `HTTP ${response.status}`;
+    throw new Error(message);
+  }
+  return payload as T;
+}
+
+interface ConsoleBProps {
+  onModeChanged: () => void;
+  assetsVersion: number;
+  dyhubRoom: string;
+  setDyhubRoom: (room: string) => void;
+  liveRoom: string;
+  setLiveRoom: (room: string) => void;
+}
+
+export function ConsoleB({
+  onModeChanged,
+  assetsVersion,
+  dyhubRoom,
+  setDyhubRoom,
+  liveRoom,
+  setLiveRoom,
+}: ConsoleBProps) {
   const [status, setStatus] = useState<StatusB | null>(null);
   const [stream, setStream] = useState<ModeSnapshot | null>(null);
   const [index, setIndex] = useState<PreviewIndex | null>(null);
@@ -51,6 +214,8 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
   const [eventText, setEventText] = useState('多少钱？');
   const [eventKind, setEventKind] = useState('chat');
   const [eventIntent, setEventIntent] = useState('price');
+  const [skuFilter, setSkuFilter] = useState('');
+  const [triggerPhrase, setTriggerPhrase] = useState('');
   const [logs, setLogs] = useState<PlayLogEntry[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -59,11 +224,20 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
   const [currentScene, setCurrentScene] = useState('');
   const [presets, setPresets] = useState<SceneEventPreset[]>([]);
   const [switchingScene, setSwitchingScene] = useState(false);
+  const [dyhubRoomState, setDyhubRoomState] = useState('未知');
+  const [dyhubWebhook, setDyhubWebhook] = useState('未注册');
+  const [dyhubBusy, setDyhubBusy] = useState(false);
+  const [liveItems, setLiveItems] = useState<LiveInteractionItem[]>([]);
+  const [liveState, setLiveState] = useState('未连接');
+  const [liveNote, setLiveNote] = useState('');
+  const [bCoreState, setBCoreState] = useState('未连接');
+  const [sourceFilter, setSourceFilter] = useState('');
+  const [kindFilter, setKindFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
 
   const videoRefs = useRef<[HTMLVideoElement | null, HTMLVideoElement | null]>([null, null]);
   const activeSlotRef = useRef(0);
   const switchTokenRef = useRef(0);
-  const fadeTimerRef = useRef<number | null>(null);
   const queueRef = useRef<ReturnType<typeof enqueuePending>['queue']>([]);
   const clipsRef = useRef<PreviewClip[]>([]);
   const currentClipIdRef = useRef('');
@@ -72,9 +246,65 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
   const lastEventIdRef = useRef('');
   const safeRef = useRef(false);
   const sceneConfiguredRef = useRef(true);
+  const skuFilterRef = useRef('');
+  const allClipsRef = useRef<PreviewClip[]>([]);
+  const assetsVersionRef = useRef(assetsVersion);
+  const seenLiveIdsRef = useRef<Set<string>>(new Set());
+  const auditSyncFailedRef = useRef(false);
+  const auditCursorRef = useRef(0);
+  // 预加载相关状态
+  const preloadClipIdRef = useRef<string>('');
+  const preloadSeqRef = useRef(0);
 
   const appendLog = useCallback((entry: PlayLogEntry) => {
     setLogs((current) => [...current.slice(-199), entry]);
+  }, []);
+
+  const markScheduled = useCallback((eventId: string, clipId: string) => {
+    if (!eventId || !clipId) return;
+    setLiveItems((current) => current.map((item) => (
+      item.id === eventId
+        ? { ...item, scheduled: clipId, status: 'queued' as const, note: '' }
+        : item
+    )));
+  }, []);
+
+  const addConsoleEvent = useCallback((payload: EventPayload, decision: EventDecision | undefined) => {
+    const clips = decision?.clips ?? [];
+    const status = decision?.status ?? '';
+    const failed = FAILED_DECISIONS.has(status);
+    // 保留具体失败状态用于显示，throttled 单独展示
+    const displayStatus: TimelineStatus = failed
+      ? (status === 'throttled' ? 'throttled' : 'unmatched')
+      : (clips.length > 0 ? 'queued' : 'pending');
+    setLiveItems((current) => [{
+      id: payload.event_id,
+      kind: payload.kind,
+      user: 'console',
+      text: payload.text ?? '',
+      at: Date.now(),
+      source: '模拟',
+      scheduled: failed ? '' : (clips[0] ?? ''),
+      note: failed ? (decision?.reason ?? '未命中规则') : '',
+      status: displayStatus,
+    }, ...current].slice(0, 50));
+  }, []);
+
+  // 预加载下一个切片到 standby video（不播放，只缓冲）
+  const preloadNextClip = useCallback((clipId: string) => {
+    if (!clipId || clipId === preloadClipIdRef.current) return;
+    const slot = 1 - activeSlotRef.current;
+    const video = videoRefs.current[slot];
+    if (!video) return;
+
+    preloadClipIdRef.current = clipId;
+    preloadSeqRef.current += 1;
+    const seq = preloadSeqRef.current;
+
+    video.muted = true;
+    video.preload = 'auto';
+    video.src = `/api/preview/${encodeURIComponent(clipId)}?seq=${seq}`;
+    video.load(); // 触发预加载，不播放
   }, []);
 
   const playClip = useCallback((nextClipId: string, reason: string): boolean => {
@@ -94,25 +324,52 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
       if (fallbackTimer !== null) window.clearTimeout(fallbackTimer);
       const previousSlot = activeSlotRef.current;
       void video.play().catch(() => {});
+      // 瞬时切换 activeSlot：OBS 端已完成视频硬切 + 音频 120ms 交叉淡化
+      // 前端仅需同步 activeSlot 状态，CSS 处理不透明度硬切（无 transition）
       activeSlotRef.current = slot;
       setActiveSlot(slot);
       currentClipIdRef.current = nextClipId;
       setClipId(nextClipId);
+      // 清除预加载状态（当前片段已播放）
+      if (preloadClipIdRef.current === nextClipId) {
+        preloadClipIdRef.current = '';
+      }
+      setLiveItems((current) => current.map((item) => (
+        item.scheduled === nextClipId && item.status === 'queued'
+          ? { ...item, status: 'playing' as const }
+          : item
+      )));
       appendLog({ type: reason, clip_id: nextClipId, at: Date.now() });
-      if (fadeTimerRef.current !== null) window.clearTimeout(fadeTimerRef.current);
-      fadeTimerRef.current = window.setTimeout(() => {
-        const old = videoRefs.current[previousSlot];
-        if (old && previousSlot !== activeSlotRef.current) old.pause();
-      }, FADE_MS);
+
+      // 旧视频在切换瞬间暂停（OBS 已隐藏，前端同步暂停释放资源）
+      const old = videoRefs.current[previousSlot];
+      if (old && previousSlot !== activeSlotRef.current) old.pause();
+
+      // 播放提交后，立即预加载下一片段（实现真正的双缓冲）
+      const current = clipsRef.current.find((clip) => clip.clip_id === nextClipId);
+      const next = pickTransitionClip(
+        clipsRef.current, nextClipId, Math.random, current ? outPose(current) : '',
+      );
+      if (next) preloadNextClip(next);
     };
 
+    // 如果预加载的就是当前要播放的，直接使用预加载的 video（无需重新 load）
+    if (preloadClipIdRef.current === nextClipId && video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) {
+      // 预加载已就绪，直接提交
+      commit();
+      return true;
+    }
+
+    // 否则正常加载
     video.addEventListener('canplay', commit, { once: true });
     video.muted = true;
+    video.preload = 'auto';
     video.src = `/api/preview/${encodeURIComponent(nextClipId)}?seq=${currentSeqRef.current}`;
     video.load();
-    fallbackTimer = window.setTimeout(commit, 1200);
+    // 缩短 fallback 到 800ms（预加载机制下大概率不会触发）
+    fallbackTimer = window.setTimeout(commit, 800);
     return true;
-  }, [appendLog]);
+  }, [appendLog, preloadNextClip]);
 
   const advancePlayback = useCallback(() => {
     const pending = queueRef.current.shift();
@@ -120,12 +377,21 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
       playClip(pending.clipId, pending.reason);
       return;
     }
-    const next = pickTransitionClip(clipsRef.current, currentClipIdRef.current);
-    if (next) playClip(next, 'transition');
+    const current = clipsRef.current.find((clip) => clip.clip_id === currentClipIdRef.current);
+    const next = pickTransitionClip(
+      clipsRef.current, currentClipIdRef.current, Math.random, current ? outPose(current) : '',
+    );
+    if (next) {
+      // 先预加载，playClip 内部会在 commit 后再次预加载下一片
+      playClip(next, 'transition');
+    }
   }, [playClip]);
 
   const handleEnded = useCallback((slot: number) => {
     if (slot !== activeSlotRef.current) return;
+    setLiveItems((current) => current.map((item) => (
+      item.status === 'playing' ? { ...item, status: 'played' as const } : item
+    )));
     advancePlayback();
   }, [advancePlayback]);
 
@@ -157,9 +423,11 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
       ]);
       setStatus(nextStatus);
       setStream(nextStream);
-      const visibleClips = sceneConfiguredRef.current
+      const availableClips = sceneConfiguredRef.current
         ? nextIndex.clips.filter((clip) => clip.available)
         : [];
+      allClipsRef.current = availableClips;
+      const visibleClips = filterBySku(availableClips, skuFilterRef.current);
       setIndex({ ...nextIndex, clips: visibleClips, clip_count: visibleClips.length });
       clipsRef.current = visibleClips;
       if (!currentClipIdRef.current && switchTokenRef.current === 0 && clipsRef.current[0]) {
@@ -170,6 +438,67 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
       setError(caught instanceof ApiError ? caught.message : String(caught));
     }
   }, [playClip]);
+
+  useEffect(() => {
+    skuFilterRef.current = skuFilter;
+    const visible = filterBySku(allClipsRef.current, skuFilter);
+    clipsRef.current = visible;
+    setIndex((current) => current
+      ? { ...current, clips: visible, clip_count: visible.length }
+      : current);
+  }, [skuFilter]);
+
+  useEffect(() => {
+    if (assetsVersionRef.current === assetsVersion) return;
+    assetsVersionRef.current = assetsVersion;
+    void refresh();
+  }, [assetsVersion, refresh]);
+
+  const refreshDyhub = useCallback(async () => {
+    try {
+      const [hooks, rooms] = await Promise.all([
+        dyhubRequest<DyhubWebhookList>('/api/webhooks'),
+        dyhubRequest<DyhubRoomList>('/api/rooms'),
+      ]);
+      const registered = hooks.webhooks?.some(
+        (target) => target.url.includes('/api/dyhub/callback'),
+      ) === true;
+      setDyhubWebhook(registered ? '已注册' : '未注册');
+      const room = rooms.rooms?.find((item) => item.roomId === dyhubRoom.trim());
+      setDyhubRoomState(room ? room.status : '未连接');
+    } catch {
+      setDyhubWebhook('dyhub 不可用');
+      setDyhubRoomState('dyhub 不可用');
+    }
+  }, [dyhubRoom]);
+
+  useEffect(() => {
+    void refreshDyhub();
+  }, []);
+
+  const connectDyhubRoom = async () => {
+    const room = dyhubRoom.trim();
+    const token = roomToken(room);
+    if (!token) {
+      setError('请填写 roomid 或直播间链接');
+      return;
+    }
+    setDyhubBusy(true);
+    setError('');
+    try {
+      const result = await dyhubRequest<{ ok?: boolean }>('/api/rooms/connect', {
+        method: 'POST',
+        body: JSON.stringify({ roomId: token }),
+      });
+      appendLog({ type: 'dyhub.connect', message: JSON.stringify(result), at: Date.now() });
+      setLiveRoom(token);
+      await refreshDyhub();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setDyhubBusy(false);
+    }
+  };
 
   const applyIntent = useCallback((intent: string) => {
     const preset = presets.find((item) => item.intent === intent);
@@ -209,6 +538,13 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
     void bootstrap();
     const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
     const socket = new WebSocket(`${scheme}://${window.location.hostname}:8766/ws`);
+    setBCoreState('连接中');
+    socket.onopen = () => { if (alive) setBCoreState('已连接'); };
+    socket.onerror = () => { if (alive) setBCoreState('连接失败'); };
+    socket.onclose = () => {
+      if (!alive) return;
+      setBCoreState((current) => current === '连接失败' ? current : '已断开');
+    };
     socket.onmessage = (event: MessageEvent<string>) => {
       const frame = parsePlaybackFrame(event.data);
       if (!frame) return;
@@ -222,6 +558,7 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
             reason: 'event.play',
             eventId: typeof eventId === 'string' ? eventId : undefined,
           });
+          markScheduled(typeof eventId === 'string' ? eventId : '', clipIdValue);
           return;
         }
       }
@@ -239,7 +576,139 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
       alive = false;
       socket.close();
     };
-  }, [appendLog, enqueuePlay, refresh]);
+  }, [appendLog, enqueuePlay, markScheduled, refresh]);
+
+  useEffect(() => {
+    const token = roomToken(liveRoom);
+    if (!token) {
+      setLiveState('未连接');
+      setLiveNote('请填写有效的 roomid 或直播间链接');
+      return;
+    }
+    setLiveState('连接中');
+    setLiveNote('');
+    setLiveItems([]);
+    seenLiveIdsRef.current.clear();
+    const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
+    const socket = new WebSocket(
+      `${scheme}://${window.location.hostname}:8757/ws?roomId=${encodeURIComponent(token)}`
+      + '&types=chat,gift,member,like,follow',
+    );
+    socket.onmessage = (event: MessageEvent<string>) => {
+      let payload: unknown;
+      try { payload = JSON.parse(event.data); } catch { return; }
+      if (!isRecord(payload)) return;
+      const kind = readString(payload['type']);
+      if (kind === '__hello' || kind === '__connecting') {
+        setLiveState('连接中');
+        setLiveNote(readString(payload['error']));
+        return;
+      }
+      if (kind === '__connected') {
+        setLiveState('已连接');
+        setLiveNote('');
+        return;
+      }
+      if (kind === '__error') {
+        setLiveState('连接失败');
+        setLiveNote(readString(payload['error']) || 'dyhub 房间连接失败');
+        return;
+      }
+      const id = readString(payload['id']);
+      if (!id || seenLiveIdsRef.current.has(id)) return;
+      seenLiveIdsRef.current.add(id);
+      const mirror = readString(payload['platform']) === 'livehub'
+        || readString(payload['rawMethod']) === 'livehub.mirror';
+      const item: LiveInteractionItem = {
+        id,
+        kind,
+        user: dyhubUser(payload),
+        text: dyhubText(payload),
+        at: Date.now(),
+        source: 'dyhub',
+        scheduled: '',
+        note: mirror ? '镜像事件 · 不调度' : '待调度',
+        status: 'pending',
+      };
+      setLiveItems((current) => [item, ...current].slice(0, 50));
+    };
+    socket.onerror = () => {
+      setLiveState('连接失败');
+      setLiveNote('dyhub WebSocket 不可用');
+    };
+    socket.onclose = () => {
+      setLiveState((current) => current === '已连接' ? '已断开' : current);
+    };
+    return () => socket.close();
+  }, [liveRoom]);
+
+  useEffect(() => {
+    let alive = true;
+    const syncAuditResults = async (): Promise<void> => {
+      try {
+        // /api/audit 按 audit_id ASC 只返回最早的 200 行；必须用 cursor 增量
+        // 拉取，否则表内超过 200 行后新写入的未命中/限流审计永远读不到。
+        const audit = await get<{ items: AuditResultRow[] }>(
+          `/api/audit?limit=200&cursor=${auditCursorRef.current}`,
+        );
+        if (!alive) return;
+        auditSyncFailedRef.current = false;
+        const unmatched = new Set<string>();
+        const throttled = new Set<string>();
+        const rejected = new Set<string>();
+        const ignored = new Set<string>();
+        const degraded = new Set<string>();
+        for (const row of audit.items) {
+          if (row.action === 'clip_unmatched') unmatched.add(row.event_id);
+          if (row.action === 'clip_throttled') throttled.add(row.event_id);
+          // 新增：覆盖整包拒绝、realism拒绝、各类降级
+          if (row.action === 'clip_rejected') rejected.add(row.event_id);
+          if (row.action === 'clip_ignored') ignored.add(row.event_id);
+          if (row.action === 'clip_degraded') degraded.add(row.event_id);
+        }
+        const last = audit.items[audit.items.length - 1];
+        if (last) auditCursorRef.current = last.audit_id;
+        setLiveItems((current) => current.map((item): LiveInteractionItem => {
+          if (item.source !== 'dyhub' || item.status !== 'pending') return item;
+          const unmatchedKey = `unmatched-dyhub-${item.id}`;
+          const throttledKey = `throttled-dyhub-${item.id}`;
+          const rejectedKey = `rejected-dyhub-${item.id}`;
+          const ignoredKey = `ignored-dyhub-${item.id}`;
+          const degradedKey = `degraded-dyhub-${item.id}`;
+          if (unmatched.has(unmatchedKey)) {
+            return { ...item, status: 'unmatched', note: '未命中规则' };
+          }
+          if (throttled.has(throttledKey)) {
+            return { ...item, status: 'throttled', note: '切换限流（12 次/分）' };
+          }
+          if (rejected.has(rejectedKey)) {
+            return { ...item, status: 'unmatched', note: '整包拒绝：索引缺失或池为空' };
+          }
+          if (ignored.has(ignoredKey)) {
+            return { ...item, status: 'unmatched', note: 'Realism引擎拒绝' };
+          }
+          if (degraded.has(degradedKey)) {
+            return { ...item, status: 'unmatched', note: '处理降级：内部错误' };
+          }
+          return item;
+        }));
+      } catch (caught) {
+        if (!alive || auditSyncFailedRef.current) return;
+        auditSyncFailedRef.current = true;
+        appendLog({
+          type: 'audit.result_sync_failed',
+          message: caught instanceof ApiError ? caught.message : String(caught),
+          at: Date.now(),
+        });
+      }
+    };
+    void syncAuditResults();
+    const timer = window.setInterval(() => { void syncAuditResults(); }, 5000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [appendLog]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -252,9 +721,6 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
     return () => window.clearInterval(timer);
   }, [enqueuePlay]);
 
-  useEffect(() => () => {
-    if (fadeTimerRef.current !== null) window.clearTimeout(fadeTimerRef.current);
-  }, []);
 
   const switchScene = async (target: SceneInfo) => {
     if (target.key === currentScene || switchingScene) return;
@@ -265,10 +731,9 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
       sceneConfiguredRef.current = result.configured;
       queueRef.current = [];
       switchTokenRef.current += 1;
-      if (fadeTimerRef.current !== null) {
-        window.clearTimeout(fadeTimerRef.current);
-        fadeTimerRef.current = null;
-      }
+      // 重置预加载状态
+      preloadClipIdRef.current = '';
+      preloadSeqRef.current = 0;
       for (const video of videoRefs.current) {
         if (!video) continue;
         video.pause();
@@ -313,10 +778,20 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
         event_id: `web-evt-${Date.now()}`,
         text: preset ? preset.text : eventText,
         intent: preset ? preset.intent : eventIntent,
+        product_id: skuFilter || undefined,
+        trigger_phrase: triggerPhrase.trim() || (preset ? preset.text : undefined),
       };
       const data = await post<EventResult>('/api/event', payload);
       appendLog({ type: 'event.sent', message: JSON.stringify(data), at: Date.now() });
+      addConsoleEvent(payload, data.decision);
       const decision = data.decision;
+      if (decision?.status === 'unmatched') {
+        appendLog({
+          type: 'event.unmatched',
+          message: `${decision.reason ?? 'no matching clip'}${decision.trigger_phrase ? ` · ${decision.trigger_phrase}` : ''}`,
+          at: Date.now(),
+        });
+      }
       const clips = decision?.clips ?? [];
       if ((decision?.played ?? 0) > 0 && clips.length > 0) {
         enqueuePlay({ clipId: clips[0], reason: 'event.play', eventId: payload.event_id });
@@ -341,10 +816,15 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
       const result = await post<StreamResult>('/api/stream/play', {
         clip_id: target,
         request_id: `web-stream-play-${Date.now()}`,
+        room_id: dyhubRoom.trim() || undefined,
       });
       appendLog({ type: 'stream.play', clip_id: target, message: JSON.stringify(result), at: Date.now() });
       if (result.accepted) {
         setStream((prev) => prev ? { ...prev, mode: 'live', streaming: true, current_clip: target } : prev);
+        if (result.dyhub) {
+          appendLog({ type: 'dyhub.link', message: JSON.stringify(result.dyhub), at: Date.now() });
+        }
+        await refreshDyhub();
       }
       await refresh();
       await onModeChanged();
@@ -386,6 +866,9 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
       if (path === '/api/recover') {
         // SAFE 期间预览被暂停且视频已 ended；恢复后需主动重启播放队列。
         safeRef.current = false;
+        // 重置预加载状态
+        preloadClipIdRef.current = '';
+        preloadSeqRef.current = 0;
         const resume = currentClipIdRef.current || clipsRef.current[0]?.clip_id || '';
         currentClipIdRef.current = '';
         if (resume) playClip(resume, 'recover');
@@ -398,6 +881,26 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
       setBusy(false);
     }
   };
+
+  const skuOptions = useMemo(
+    () => Array.from(new Set((index?.clips ?? [])
+      .map((clip) => clip.product_id)
+      .filter((id): id is string => Boolean(id)))),
+    [index],
+  );
+  const sourceOptions = useMemo(
+    () => Array.from(new Set(liveItems.map((item) => item.source))),
+    [liveItems],
+  );
+  const kindOptions = useMemo(
+    () => Array.from(new Set(liveItems.map((item) => item.kind))),
+    [liveItems],
+  );
+  const visibleItems = useMemo(() => liveItems.filter((item) => (
+    (!sourceFilter || item.source === sourceFilter)
+    && (!kindFilter || item.kind === kindFilter)
+    && (!statusFilter || item.status === statusFilter)
+  )), [liveItems, sourceFilter, kindFilter, statusFilter]);
 
   return (
     <>
@@ -448,7 +951,18 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
       </section>
 
       <div className="grid cols-2">
+        <div className="grid">
         <Card title="切片预览">
+          <div className="field">
+            <label htmlFor="sku-filter">SKU 过滤</label>
+            <select id="sku-filter" value={skuFilter}
+              onChange={(e) => setSkuFilter(e.target.value)}>
+              <option value="">全部（含通用切片）</option>
+              {skuOptions.map((sku) => (
+                <option key={sku} value={sku}>{sku}</option>
+              ))}
+            </select>
+          </div>
           <div className="field">
             <label htmlFor="clip-select">选择切片</label>
             <select id="clip-select" value={clipId} onChange={(e) => {
@@ -459,7 +973,12 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
               playClip(value, 'manual');
             }}>
               {index?.clips.map((clip) => (
-                <option key={clip.clip_id} value={clip.clip_id}>{clip.clip_id}</option>
+                <option key={clip.clip_id} value={clip.clip_id}>
+                  {clip.clip_id}
+                  {clip.product_id ? ` · ${clip.product_id}` : ''}
+                  {clip.action ? ` · ${clip.action}` : ''}
+                  {clip.has_variable_info ? ' · 含可变信息' : ''}
+                </option>
               ))}
             </select>
           </div>
@@ -483,6 +1002,64 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
           </div>
           <p className="hint">{index?.bundle_version ?? '无 ACTIVE 资源包'} · Range 206 · 零上游调用 · A/B 淡入衔接</p>
         </Card>
+
+        <Card title="事件时间线" badge={`${visibleItems.length} / ${liveItems.length} 条`}>
+          <div className="stat-grid">
+            <Stat label="订阅房间" value={roomToken(liveRoom) || '—'} />
+            <Stat label="连接状态" value={liveState} />
+            <Stat label="调度结果通道" value={bCoreState} />
+          </div>
+          {liveNote ? <p className="hint">{liveNote}</p> : null}
+          {bCoreState !== '已连接' ? (
+            <p className="hint">B-core WS 8766 未连通时调度结果无法回传，事件会停在待调度。</p>
+          ) : null}
+          <div className="timeline-filters">
+            <select aria-label="来源筛选" value={sourceFilter}
+              onChange={(event) => setSourceFilter(event.target.value)}>
+              <option value="">全部来源</option>
+              {sourceOptions.map((source) => (
+                <option key={source} value={source}>{source}</option>
+              ))}
+            </select>
+            <select aria-label="类型筛选" value={kindFilter}
+              onChange={(event) => setKindFilter(event.target.value)}>
+              <option value="">全部类型</option>
+              {kindOptions.map((kind) => (
+                <option key={kind} value={kind}>{timelineKind(kind)}</option>
+              ))}
+            </select>
+            <select aria-label="结果筛选" value={statusFilter}
+              onChange={(event) => setStatusFilter(event.target.value)}>
+              <option value="">全部结果</option>
+              {TIMELINE_STATUS_FILTERS.map((option) => (
+                <option key={option.value} value={option.value}>{option.label}</option>
+              ))}
+            </select>
+          </div>
+          <div className="timeline-list" aria-live="polite">
+            {visibleItems.length === 0 ? (
+              <div className="timeline-empty">
+                {liveItems.length === 0 ? '等待事件…' : '当前筛选无匹配事件'}
+              </div>
+            ) : visibleItems.map((item) => (
+              <div className="timeline-row" key={item.id} title={item.note || undefined}>
+                <span className="timeline-at">
+                  {new Date(item.at).toLocaleTimeString('zh-CN', { hour12: false })}
+                </span>
+                <span className="timeline-source">{item.source}</span>
+                <span className="timeline-kind">{timelineKind(item.kind)}</span>
+                <span className="timeline-text">{item.text || item.user || '—'}</span>
+                <span className={`timeline-status ${item.status}`}>
+                  {TIMELINE_STATUS_LABEL[item.status]}
+                </span>
+              </div>
+            ))}
+          </div>
+          <p className="hint">
+            事件来自 dyhub WS 8757；调度结果依赖 B-core WS 8766（需 uvicorn WebSocket 协议库），未命中与切换限流由只读审计增量补标；播放仅推进已排队事件。
+          </p>
+        </Card>
+        </div>
 
         <div className="grid">
           <Card title="OBS 推流控制">
@@ -513,6 +1090,44 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
             <p className="hint">切片写入 OBS 媒体源「媒体」，切到 AI_LIVE 场景并由 OBS 推流；RTMP 地址在 OBS 设置中配置。</p>
           </Card>
 
+          <Card title="DyHub 事件接入">
+            <div className="field">
+              <label htmlFor="dyhub-room">直播间 roomid / 链接</label>
+              <input
+                id="dyhub-room"
+                value={dyhubRoom}
+                onChange={(event) => setDyhubRoom(event.target.value)}
+                placeholder="243662118740 或 https://live.douyin.com/..."
+              />
+            </div>
+            <div className="stat-grid">
+              <Stat label="房间状态" value={dyhubRoomState} />
+              <Stat label="回调 Webhook" value={dyhubWebhook} />
+            </div>
+            <div className="actions">
+              <button
+                className="btn"
+                type="button"
+                disabled={dyhubBusy}
+                onClick={() => void connectDyhubRoom()}
+              >
+                连接房间
+              </button>
+              <button
+                className="btn"
+                type="button"
+                disabled={dyhubBusy}
+                onClick={() => void refreshDyhub()}
+              >
+                刷新状态
+              </button>
+            </div>
+            <p className="hint">
+              B-core 启动时按 <code>DYHUB_ROOM_ID</code> 把 <code>/api/dyhub/callback</code> 幂等注册到 dyhub，
+              开始推流时会再次补注册；弹幕事件经 Webhook 回到播出调度，结果不回写 dyhub。
+            </p>
+          </Card>
+
           <Card title="事件测试台">
             <div className="actions">
               {presets.map((preset, index) => (
@@ -535,6 +1150,12 @@ export function ConsoleB({ onModeChanged }: { onModeChanged: () => void }) {
             <div className="field">
               <label htmlFor="event-text">文本</label>
               <input id="event-text" value={eventText} onChange={(e) => setEventText(e.target.value)} />
+            </div>
+            <div className="field">
+              <label htmlFor="event-trigger">触发短语（可选）</label>
+              <input id="event-trigger" value={triggerPhrase}
+                placeholder="例如：背后再看一下呗"
+                onChange={(e) => setTriggerPhrase(e.target.value)} />
             </div>
             <div className="field">
               <label htmlFor="event-intent">意图</label>

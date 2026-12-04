@@ -33,6 +33,10 @@ from shared_core.provider_ports import (
 )
 from shared_core.unified_spec import Spec
 
+from ._ffmpeg import loudnorm_filter
+from ._ffmpeg import loudnorm_two_pass_first
+from ._ffmpeg import loudnorm_two_pass_second
+
 _REASON = "backend not configured (set the provider's env vars on the GPU host)"
 
 
@@ -94,15 +98,70 @@ class RealRender:
 class RealNormalizer:
     def transcode(self, src: VideoArtifact, spec: Spec, out_dir: str) -> MediaArtifact:
         out = Path(out_dir) / f"{Path(src.path).stem}_final.mp4"
+
+        # 使用双遍 loudnorm 进行精确音频响度标准化（-16 LUFS）
+        # 第一遍：分析音频获取 measured 参数
+        import subprocess
+        import json
+
+        first_pass_argv = loudnorm_two_pass_first(src.path)
+        try:
+            result = subprocess.run(first_pass_argv, capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired as exc:
+            raise ProviderUnavailable(f"loudnorm first pass timeout: {exc}") from exc
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ProviderUnavailable(f"loudnorm first pass failed: {exc}") from exc
+
+        if result.returncode != 0:
+            # 兜底：单遍 linear 模式
+            print(f"[RealNormalizer] WARNING: loudnorm first pass failed, fallback to linear: {result.stderr[:200]}")
+            return self._transcode_single_pass(src, spec, out_dir)
+
+        # 解析第一遍输出的 JSON
+        measured_json = None
+        for line in reversed(result.stderr.strip().split('\n')):
+            line = line.strip()
+            if line.startswith('{') and 'input_i' in line:
+                try:
+                    measured_json = json.loads(line)
+                    break
+                except json.JSONDecodeError:
+                    continue
+
+        if measured_json is None:
+            # 兜底：单遍 linear 模式
+            print(f"[RealNormalizer] WARNING: Failed to parse loudnorm JSON, fallback to linear")
+            return self._transcode_single_pass(src, spec, out_dir)
+
+        # 第二遍：应用 measured 参数进行精确标准化
+        second_pass_argv = loudnorm_two_pass_second(
+            src.path, str(out), measured_json,
+            c_v="libx264", profile_v="main", g=str(spec.fps * 2),
+            pix_fmt="yuv420p", c_a="aac", ar="48000", ac="2",
+            vf=f"scale={spec.width}:{spec.height},fps={spec.fps}"
+        )
+
+        try:
+            subprocess.run(second_pass_argv, check=True, capture_output=True, timeout=600)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ProviderUnavailable(f"normalizer second pass failed: {exc}") from exc
+
+        return MediaArtifact(str(out), _sha256(out), spec.fps, 0, spec.seam_ms,
+                             "bake", "mp4", spec.width, spec.height)
+
+    def _transcode_single_pass(self, src: VideoArtifact, spec: Spec, out_dir: str) -> MediaArtifact:
+        """兜底：单遍 linear 模式转码。"""
+        out = Path(out_dir) / f"{Path(src.path).stem}_final.mp4"
         cmd = ["ffmpeg", "-i", src.path,
                "-vf", f"scale={spec.width}:{spec.height},fps={spec.fps}",
+               "-af", loudnorm_filter(two_pass=False),
                "-c:v", "libx264", "-profile:v", "main", "-g", str(spec.fps * 2),
                "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "48000", "-ac", "2",
                "-y", str(out)]
         try:
             subprocess.run(cmd, check=True, capture_output=True, timeout=600)
         except (OSError, subprocess.SubprocessError) as exc:
-            raise ProviderUnavailable(f"normalizer failed: {exc}") from exc
+            raise ProviderUnavailable(f"normalizer single pass failed: {exc}") from exc
         return MediaArtifact(str(out), _sha256(out), spec.fps, 0, spec.seam_ms,
                              "bake", "mp4", spec.width, spec.height)
 

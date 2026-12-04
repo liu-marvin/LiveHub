@@ -59,7 +59,28 @@
   box-shadow: var(--shadow);
 }
 .card h2 { margin: 0 0 14px; font-size: 16px; }
+.card h2.card-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.card-badge { color: var(--muted); font-size: 12px; font-weight: 500; border: 1px solid var(--line);
+  border-radius: 999px; padding: 3px 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .card h3 { margin: 18px 0 10px; font-size: 14px; color: var(--muted); }
+
+.timeline-filters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+.timeline-filters select { width: 100%; border: 1px solid var(--line); background: var(--bg);
+  color: var(--text); border-radius: 10px; padding: 9px 10px; outline: none; }
+.timeline-filters select:focus { border-color: var(--accent); }
+.timeline-list { max-height: 260px; overflow: auto; border-top: 1px solid var(--line); }
+.timeline-row { display: grid; grid-template-columns: 84px 64px 56px minmax(0, 1fr) 84px;
+  align-items: center; gap: 8px; padding: 9px 4px; border-bottom: 1px solid var(--line); font-size: 12px; }
+.timeline-at { color: var(--muted); font-variant-numeric: tabular-nums; }
+.timeline-source { color: var(--muted); }
+.timeline-kind { color: var(--accent-2); }
+.timeline-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.timeline-status { text-align: right; font-weight: 600; }
+.timeline-status.pending, .timeline-status.unmatched { color: var(--muted); }
+.timeline-status.queued { color: var(--warn); }
+.timeline-status.playing { color: var(--accent); }
+.timeline-status.played { color: var(--ok); }
+.timeline-empty { padding: 18px 4px; color: var(--muted); font-size: 12px; }
 
 .field { display: grid; gap: 6px; margin-bottom: 12px; }
 .field label { color: var(--muted); font-size: 13px; }
@@ -108,12 +129,18 @@ th { color: var(--muted); font-weight: 600; }
   background: #000;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 180ms ease;
+  /* 移除 transition: opacity 180ms ease - 它导致淡入淡出期间两个视频同时可见，产生重影 */
+  /* 使用 display:none/block 或直接切换 opacity 无过渡，实现硬切换，零重影 */
 }
 .video-wrap .preview-video.active { opacity: 1; pointer-events: auto; z-index: 2; }
 
 .log { max-height: 260px; overflow: auto; background: var(--bg); border-radius: 10px; padding: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 .log div { padding: 3px 0; border-bottom: 1px solid rgba(38,55,82,0.5); }
+
+.dyhub-wrap { display: flex; flex-direction: column; height: calc(100vh - 150px); min-height: 520px; }
+.dyhub-frame { flex: 1; width: 100%; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.dyhub-state { display: grid; place-items: center; gap: 12px; height: 100%; min-height: 360px; color: var(--muted); }
+.dyhub-state p { margin: 0; text-align: center; }
 
 @media (max-width: 980px) {
   .grid.cols-2, .grid.cols-3 { grid-template-columns: 1fr; }

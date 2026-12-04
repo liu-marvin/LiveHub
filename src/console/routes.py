@@ -24,6 +24,7 @@ ALERTS_PATH = "/api/alerts"
 STATUS_PATH = "/api/status"
 DEBUG_ACTIVE_BUNDLE_PATH = "/api/debug/active-bundle"
 DEBUG_RATELIMIT_PATH = "/api/debug/ratelimit"
+METRICS_CLIPS_PATH = "/api/metrics/clips"
 PREVIEW_PREFIX = "/api/preview/"
 FALLBACK_PREFIX = "/api"
 
@@ -72,6 +73,7 @@ _RULES: tuple[_Rule, ...] = (
     _Rule("/api/event", "B"),
     _Rule(AUDIT_PATH, "local", allow_retry=True),
     _Rule(ALERTS_PATH, "local", allow_retry=True),
+    _Rule(METRICS_CLIPS_PATH, "local", allow_retry=True),
     _Rule(STATUS_PATH, "A", allow_retry=True, query_split=True),  # 唯一的查询分流
     _Rule("/api/inventory/retire", "A"),
     _Rule("/api/bundle", "A"),

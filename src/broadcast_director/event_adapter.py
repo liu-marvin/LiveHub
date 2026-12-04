@@ -41,6 +41,10 @@ class NormalizedEvent:
     created_at_ms: int
     room_id: str
     intent: str | None = None
+    product_id: str | None = None
+    trigger_phrase: str | None = None
+    value: int = 0
+    """礼物钻石数。来自调用方显式提供的 value；缺省 0，服务端不推测。"""
 
 
 def _hash_optional(value: str | None) -> str | None:
@@ -62,6 +66,9 @@ def normalize(req: Any, room_id: str, occurred_at_ms: int) -> NormalizedEvent:
     source = str(getattr(req, "source", "") or "").strip()
     up = str(getattr(req, "upstream_event_id", "") or "").strip() or None
     eid = str(getattr(req, "event_id", "") or "").strip() or None
+    raw_value = getattr(req, "value", 0) or 0
+    if isinstance(raw_value, bool) or not isinstance(raw_value, int) or raw_value < 0:
+        raise ValueError("value must be a non-negative integer")
     return NormalizedEvent(
         source=source,
         upstream_event_id=up,
@@ -73,6 +80,9 @@ def normalize(req: Any, room_id: str, occurred_at_ms: int) -> NormalizedEvent:
         created_at_ms=wall_ms(),
         room_id=room_id,
         intent=(str(getattr(req, "intent", "") or "").strip() or None),
+        product_id=(str(getattr(req, "product_id", "") or "").strip() or None),
+        trigger_phrase=(str(getattr(req, "trigger_phrase", "") or "").strip() or None),
+        value=int(raw_value),
     )
 
 

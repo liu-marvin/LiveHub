@@ -41,6 +41,7 @@ from .generation_provider import SCENE_KEYS as _SCENE_KEYS
 from .production_scheduler import AutoPublishScheduler, make_batch_id
 from .providers.generation_render import GenerationRender
 from .providers.registry import bind as bind_ports
+from .sku_csv import parse_sku_csv, select_sku, sku_scene_params
 
 HTTP_BY_CODE = {0: 200, 400: 400, 401: 401, 403: 403, 409: 409, 422: 422, 503: 503}
 
@@ -106,6 +107,9 @@ class SceneParamsModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
     person_image: str | None = None
     product_image: str | None = None
+    host_intro: str | None = None
+    sku_csv: str | None = None
+    sku_id: str | None = None
     product_price: str | None = None
     promo_price: str | None = None
     product_intro: str | None = None
@@ -121,6 +125,16 @@ class SceneParamsModel(BaseModel):
     package: str | None = None
     room_count: int | None = Field(default=None, ge=1, le=1000)
     suffix: str | None = None
+    clip_category: Literal[
+        "opening", "introduction", "demonstration", "qa", "interaction",
+        "transition", "marketing", "rhythm", "fallback",
+    ] | None = None
+    action: str | None = Field(default=None, max_length=64)
+    trigger_phrases: list[str] | None = Field(default=None, max_length=50)
+    has_variable_info: bool = False
+    interruptible: bool = False
+    in_pose: str | None = Field(default=None, max_length=64)
+    out_pose: str | None = Field(default=None, max_length=64)
 
 
 class GenerationRequestModel(BaseModel):
@@ -208,10 +222,34 @@ def _save_image(value: str | None, dest: Path) -> str:
     return str(path)
 
 
+def _apply_sku_csv(params: dict[str, Any]) -> None:
+    """解析选中的 SKU；CSV 文本不进入槽位，只合并其结构化描述字段。
+
+    表单中显式填写的同名字段优先（setdefault），避免导入文件覆盖人工输入。
+    """
+    raw = str(params.pop("sku_csv", "") or "")
+    selected = str(params.pop("sku_id", "") or "")
+    if not raw:
+        return
+    record = select_sku(parse_sku_csv(raw), selected)
+    for key, value in sku_scene_params(record).items():
+        if value:
+            params.setdefault(key, value)
+
+
 def _materialise_request(req: "GenerationRequestModel", inputs_dir: Path) -> gen.GenerationRequest:
     params: dict[str, Any] = (
         req.scene_params.model_dump(exclude_none=True) if req.scene_params else {}
     )
+    _apply_sku_csv(params)
+    clip_category = str(params.pop("clip_category", "") or "")
+    action = str(params.pop("action", "") or "")
+    raw_phrases = params.pop("trigger_phrases", None) or []
+    trigger_phrases = tuple(str(p).strip() for p in raw_phrases if str(p).strip())
+    has_variable_info = bool(params.pop("has_variable_info", False))
+    interruptible = bool(params.pop("interruptible", False))
+    in_pose = str(params.pop("in_pose", "") or "")
+    out_pose = str(params.pop("out_pose", "") or "")
     # 顶层图片字段优先（兼容旧调用方）；场景参数里的图片作为补充。
     person_value = req.person_image or params.get("person_image")
     product_value = req.product_image or params.get("product_image")
@@ -235,6 +273,13 @@ def _materialise_request(req: "GenerationRequestModel", inputs_dir: Path) -> gen
         count=req.count, clip_duration_s=req.clip_duration_s,
         scenes=_normalise_request_scenes(req.scenes),
         scene_params=scene_params,
+        clip_category=clip_category,
+        action=action,
+        trigger_phrases=trigger_phrases,
+        has_variable_info=has_variable_info,
+        interruptible=interruptible,
+        in_pose=in_pose,
+        out_pose=out_pose,
     )
 
 
@@ -335,6 +380,10 @@ def create_app(state: AppState | None = None) -> FastAPI:
             "blocked": 0,
             "generation_mode": s.generator.mode if s.generator else "none",
             "generation_available": s.generator is not None,
+            "product_catalog": [
+                {"id": pid, "name": str(info.get("name") or pid)}
+                for pid, info in sorted(s.registry["lexicon"].get("product_db", {}).items())
+            ],
             "inventory": _inventory_projection(s),
         }, tid)
 
@@ -461,6 +510,10 @@ def create_app(state: AppState | None = None) -> FastAPI:
                 if req.scene_params else {}
             )
             try:
+                _apply_sku_csv(om_params)
+            except ValueError as exc:
+                return envelope_err(422, f"invalid scene params: {exc}", tid)
+            try:
                 done = om_render(OpenMotionJob(
                     job_id=tid, scene=scenes[0],
                     title=req.theme or "场景视频",
@@ -507,7 +560,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
         try:
             gen_req = _materialise_request(req, inputs_dir)
         except Exception as exc:
-            return envelope_err(422, f"invalid image input: {exc}", tid)
+            return envelope_err(422, f"invalid scene params: {exc}", tid)
 
         # 幂等重放：成功/已发布的批次返回存储的结果。
         # FAILED 批次不是已完成的结果：永远重放它

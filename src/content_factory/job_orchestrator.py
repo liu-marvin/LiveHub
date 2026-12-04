@@ -138,7 +138,8 @@ def gate_and_review(ctx: JobContext, script: Script) -> dict:
     """SCRIPTED 与 TTS_DONE 之间的两个串行硬检查点。"""
     g = gate_check(ctx.spec, ctx.ports)          # 1. bench_gate
     clip = {"text": script.text, "product_id": script.product_id,
-            "product_numbers": list(script.product_numbers)}
+            "product_numbers": list(script.product_numbers),
+            "has_variable_info": script.has_variable_info}
     r = compliance_check(clip, ctx.registry["lexicon"], ctx.registry,
                          ctx.clock.now_ms)        # 2. compliance_check
     if not r.passed:
