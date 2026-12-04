@@ -42,7 +42,10 @@ export interface StatusB {
 
 export interface ModeSnapshot {
   mode: Mode;
-  streaming: boolean;
+  streaming: boolean | null;
+  current_clip?: string;
+  media_cursor_ms?: number | null;
+  media_state?: string | null;
   last_error?: string;
   rtmp_endpoint_redacted?: string;
   restart_count?: number;

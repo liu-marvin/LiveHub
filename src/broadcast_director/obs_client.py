@@ -16,7 +16,11 @@ import logging
 import os
 import time
 from dataclasses import dataclass, field
+from functools import wraps
+from threading import RLock
 from typing import Any
+
+from obsws_python.error import OBSSDKRequestError
 
 # obsws-python 在连接失败时用 logger.exception() 打印整段 traceback，
 # 且在连接时用 logger.info() 输出明文密码。服务启动早于 OBS 时这会
@@ -49,19 +53,20 @@ _STREAM_WRITE_OPS = frozenset({"StartStream", "StopStream"})
 _READONLY_OPS = frozenset({
     "GetVersion", "GetSceneList", "GetCurrentProgramScene",
     "GetSceneItemList", "GetSourceActive", "GetInputSettings",
-    "GetMediaInputStatus",
+    "GetMediaInputStatus", "GetInputVolume", "GetSourceFilterList",
 }) | _STREAM_READ_OPS
 _SCENE_WRITE_OPS = frozenset({
-    "SetCurrentProgramScene", "SetSceneItemEnabled", "SetInputSettings",
+    "SetCurrentProgramScene", "SetSceneItemEnabled", "SetSceneItemIndex", "SetInputSettings",
 })
 _AI_MARK_OPS = frozenset({
     "SetAiLabelVisible", "WriteAiLabelMark",
 })
 _MEDIA_OPS = frozenset({
-    "TriggerMediaInputAction", "SetSourceRender", "SetInputVolume",
+    "TriggerMediaInputAction", "SetMediaInputCursor", "SetInputVolume",
     "SetCurrentSceneTransition", "SetCurrentSceneTransitionDuration",
 })
-_RESTRICTED_DENY = _SCENE_WRITE_OPS | _AI_MARK_OPS | _MEDIA_OPS | _STREAM_WRITE_OPS
+_FILTER_WRITE_OPS = frozenset({"CreateSourceFilter", "SetSourceFilterSettings"})
+_RESTRICTED_DENY = _SCENE_WRITE_OPS | _AI_MARK_OPS | _MEDIA_OPS | _STREAM_WRITE_OPS | _FILTER_WRITE_OPS
 
 
 class ObsUnavailable(RuntimeError):
@@ -107,6 +112,14 @@ _UNCACHED_OPS = frozenset({
 })
 
 
+def _serialized(method):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self._io_lock:
+            return method(self, *args, **kwargs)
+    return wrapped
+
+
 class _V5:
     """由 ``obsws_python.ReqClient`` 支撑的 obs-websocket v5 客户端。
 
@@ -118,6 +131,7 @@ class _V5:
         self.host = os.environ.get("OBS_WS_HOST", "").strip()
         self.port = int(os.environ.get("OBS_WS_PORT", "4455") or 4455)
         self.password = os.environ.get("OBS_WS_PASSWORD", "").strip()
+        self._io_lock = RLock()
         self._client: Any = None
         self._retry_after: float = 0.0
         self._failures: int = 0
@@ -137,6 +151,7 @@ class _V5:
                 key_parts.append(f"{k}={payload[k]}")
         return "|".join(key_parts)
 
+    @_serialized
     def call(self, op: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         """发送一条原始 v5 请求；返回最小的 ``requestStatus`` 字典。
 
@@ -149,6 +164,7 @@ class _V5:
         cache_key = self._make_cache_key(op, payload)
         is_readonly = op in _READONLY_CACHE_OPS
         is_uncached = op in _UNCACHED_OPS
+        fresh_status = op == "GetStreamStatus"
 
         # 关键时序操作：永远不走缓存，直接直连
         if is_uncached:
@@ -156,7 +172,7 @@ class _V5:
 
         # 只读：尝试缓存命中
         if is_readonly:
-            cached = self._read_cache.get(cache_key)
+            cached = None if fresh_status else self._read_cache.get(cache_key)
             if cached and cached[1] > now:
                 # 命中：返回缓存数据，构造成功响应
                 return {"requestStatus": {"result": 100}, "responseData": cached[2]}
@@ -175,15 +191,18 @@ class _V5:
                                          password=self.password)
             # raw=True 返回响应数据字典本身；set/toggle 请求可能为空。
             response = self._client.send(op, payload or {}, raw=True)
+        except OBSSDKRequestError as exc:
+            # OBS rejected one request; its transport is still usable.
+            return {"requestStatus": {"result": 0, "comment": f"{type(exc).__name__}: {exc}"}}
         except Exception as exc:
             # 死连接必须丢弃：否则 obsws-python 会复用已关闭的 socket，
             # 后续每个请求都稳定失败（WebSocketConnectionClosedException）。
-            self._client = None
+            self._disconnect()
             self._failures += 1
             self._retry_after = now + min(2 ** min(self._failures, 5), 30)
             # 只读失败时，若有过期缓存则返回过期数据（stale-while-revalidate）
             if is_readonly:
-                cached = self._read_cache.get(cache_key)
+                cached = None if fresh_status else self._read_cache.get(cache_key)
                 if cached:
                     return {"requestStatus": {"result": 100}, "responseData": cached[2]}
             return {"requestStatus": {
@@ -193,12 +212,13 @@ class _V5:
         self._retry_after = 0.0
 
         # 只读成功：更新缓存
-        if is_readonly and isinstance(response, dict):
+        if is_readonly and not fresh_status and isinstance(response, dict):
             self._read_cache[cache_key] = (cache_key, now + _READ_CACHE_TTL, response)
 
         return {"requestStatus": {"result": 100},
                 "responseData": response if isinstance(response, dict) else {}}
 
+    @_serialized
     def invalidate_cache(self, op: str | None = None, payload: dict[str, Any] | None = None) -> None:
         """使缓存失效：写操作后调用，或显式刷新。"""
         if op is None:
@@ -207,6 +227,7 @@ class _V5:
             cache_key = self._make_cache_key(op, payload)
             self._read_cache.pop(cache_key, None)
 
+    @_serialized
     def uncached_call(self, op: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         """发送一条原始 v5 请求，**完全绕过缓存**，直连 OBS 获取实时状态。
 
@@ -221,8 +242,11 @@ class _V5:
                 self._client = ReqClient(host=self.host, port=self.port,
                                          password=self.password)
             response = self._client.send(op, payload or {}, raw=True)
+        except OBSSDKRequestError as exc:
+            # OBS rejected one request; its transport is still usable.
+            return {"requestStatus": {"result": 0, "comment": f"{type(exc).__name__}: {exc}"}}
         except Exception as exc:
-            self._client = None
+            self._disconnect()
             self._failures += 1
             self._retry_after = time.monotonic() + min(2 ** min(self._failures, 5), 30)
             return {"requestStatus": {
@@ -233,34 +257,41 @@ class _V5:
         return {"requestStatus": {"result": 100},
                 "responseData": response if isinstance(response, dict) else {}}
 
-    def close(self) -> None:
+    def _disconnect(self) -> None:
         if self._client is not None:
             try:
                 self._client.base_client.ws.close()
             except Exception:
                 pass
             self._client = None
+
+    @_serialized
+    def close(self) -> None:
+        self._disconnect()
         self._read_cache.clear()
 
 
 _V5_CLIENT: _V5 | None = None
+_V5_LOCK = RLock()
 
 
 def _v5() -> _V5 | None:
     global _V5_CLIENT
-    if _V5_CLIENT is None:
-        client = _V5()
-        if client.enabled():
-            _V5_CLIENT = client
-    return _V5_CLIENT
+    with _V5_LOCK:
+        if _V5_CLIENT is None:
+            client = _V5()
+            if client.enabled():
+                _V5_CLIENT = client
+        return _V5_CLIENT
 
 
 def reset_v5() -> None:
     """断开活动连接（测试 / 应用关闭时）。"""
     global _V5_CLIENT
-    if _V5_CLIENT is not None:
-        _V5_CLIENT.close()
-    _V5_CLIENT = None
+    with _V5_LOCK:
+        if _V5_CLIENT is not None:
+            _V5_CLIENT.close()
+        _V5_CLIENT = None
 
 
 def _send(op: str, payload: dict[str, Any] | None, intent: str) -> ObsReceipt:
@@ -373,6 +404,10 @@ _READ = RestrictedObsClient()
 # ---- A/B 双缓冲导演器 ---------------------------------------------
 
 _FADE_STEPS = 4
+_DISSOLVE_FILTER = "LiveHub A/B Dissolve"
+_DISSOLVE_KIND = "color_filter_v2"
+_DISSOLVE_STEPS = 12
+_DISSOLVE_SECONDS = 0.45
 # 预热等待配置：增加超时和轮询频率，确保首帧就绪
 _PREWARM_TIMEOUT = 1.0      # 预热最长等待 1000ms（从 500ms 增加）
 _PREWARM_POLL_INTERVAL = 0.01  # 10ms 轮询间隔（从 20ms 减少）
@@ -500,90 +535,115 @@ class ObsDirector:
         except Exception as e:
             raise ObsUnavailable(f"双缓冲源验证失败: {e}")
 
-    def prepare(self, clip_path: str, loop: bool = False) -> ObsReceipt:
-        """预加载 standby 槽位（零黑帧、零重影版本）。
-
-        双缓冲模式预热流程（严格时序）：
-        1. SetInputSettings 设置文件
-        2. render=True + 静音(-60dB) + PLAY → 解码首帧
-        3. 轮询等待首帧解码完成（mediaState=PLAYING），最长 1000ms，10ms 轮询
-        4. 关键：显式 seek 到 0ms（在 PAUSE 之前），确保定位到精确首帧
-        5. 验证 seek 完成：再次查询 mediaCursor 确认接近 0
-        6. PAUSE 暂停在精确首帧
-        7. render=False 隐藏（预热完成，不显示，避免重影）
-        8. 显式设置音量 -60dB 并验证，确保状态确定
-        切换时：瞬时 render切换 + 纯音频 crossfade
-        """
-        if self.dual_buffer:
-            self._ensure_validated()
-            if not self.dual_buffer:
-                return self._prepare_single_buffer(clip_path)
-            slot = self.standby()
-            source_name = self.slots[slot]
-        else:
-            source_name = self.media_source
-
-        receipt = self.client.call("SetInputSettings", {
-            "inputName": source_name,
-            "inputSettings": {"local_file": clip_path, "loop": loop},
+    def set_slot_visible(self, source: str, visible: bool) -> ObsReceipt:
+        """OBS WebSocket v5 visibility applies to a scene item, not the source."""
+        items = _READ.query("GetSceneItemList", {"sceneName": SCENE_AI_LIVE})
+        ids = [item.get("sceneItemId") for item in items.get("sceneItems", [])
+               if item.get("sourceName") == source and type(item.get("sceneItemId")) is int]
+        if len(ids) != 1:
+            return ObsReceipt(False, f"Expected one OBS scene item for {source} in {SCENE_AI_LIVE}")
+        return self.client.call("SetSceneItemEnabled", {
+            "sceneName": SCENE_AI_LIVE, "sceneItemId": ids[0], "sceneItemEnabled": visible,
         })
-        if not receipt.accepted:
-            return receipt
 
-        if self.dual_buffer:
-            # 双缓冲预热：解码首帧并静音暂停，最后隐藏
-            self.client.call("SetSourceRender", {"source": source_name, "render": True})
-            self._set_volume_with_retry(source_name, -60.0, verify=True)  # 强制静音并验证
-            self.client.call("TriggerMediaInputAction", {"inputName": source_name, "mediaAction": MEDIA_PLAY})
+    def ensure_on_air_visible(self) -> ObsReceipt:
+        source = self.slots[self.active]
+        items = _READ.query("GetSceneItemList", {"sceneName": SCENE_AI_LIVE})
+        matching = [item for item in items.get("sceneItems", []) if item.get("sourceName") == source]
+        if len(matching) != 1:
+            return ObsReceipt(False, f"Expected one on-air item for {source} in {SCENE_AI_LIVE}")
+        if matching[0].get("sceneItemEnabled") is True:
+            return ObsReceipt(True, "On-air item remains visible")
+        return self.set_slot_visible(source, True)
 
-            # 轮询等待首帧解码完成（mediaState=PLAYING）
-            # 使用 uncached 查询，避免读到 1 秒前的缓存状态
-            deadline = time.monotonic() + _PREWARM_TIMEOUT
-            playing_confirmed = False
-            while time.monotonic() < deadline:
-                try:
-                    status = self.client.query_uncached("GetMediaInputStatus", {"inputName": source_name})
-                    if status.get("mediaState") == MEDIA_PLAYING:
-                        playing_confirmed = True
-                        break
-                except Exception:
-                    pass
-                time.sleep(_PREWARM_POLL_INTERVAL)
+    def _dissolve_filter(self, source: str) -> dict[str, Any] | None:
+        filters = _READ.query("GetSourceFilterList", {"sourceName": source})
+        return next((f for f in filters.get("filters", [])
+                     if f.get("filterName") == _DISSOLVE_FILTER), None)
 
-            if not playing_confirmed:
-                print(f"[ObsDirector] WARNING: Prewarm timeout for {source_name}, mediaState may not be PLAYING")
+    def _set_dissolve_opacity(self, source: str, opacity: float) -> ObsReceipt:
+        return self.client.call("SetSourceFilterSettings", {
+            "sourceName": source, "filterName": _DISSOLVE_FILTER,
+            "filterSettings": {"opacity": opacity}, "overlay": True,
+        })
 
-            # 关键修复：显式 seek 到 0ms（在 PAUSE 之前）
-            # 这确保暂停发生在精确的第 0 帧，防止某些编码格式首帧非关键帧导致的黑帧/重影
-            try:
-                self.client.call("SetMediaInputCursor", {
-                    "inputName": source_name,
-                    "mediaCursor": 0  # 毫秒，定位到 0ms = 第 0 帧
+    def reset_dissolve(self, source: str) -> ObsReceipt:
+        """Reset a previously faded source before it becomes the incoming layer."""
+        try:
+            existing = self._dissolve_filter(source)
+        except (ObsUnavailable, OSError, RuntimeError) as exc:
+            return ObsReceipt(False, f"Cannot verify OBS fade filter: {exc}")
+        if existing and existing.get("filterKind") == _DISSOLVE_KIND:
+            if existing.get("filterSettings", {}).get("opacity", 1.0) != 1.0:
+                return self._set_dissolve_opacity(source, 1.0)
+        return ObsReceipt(True, "No opacity reset needed")
+
+    def _dissolve_out(self, source: str) -> bool:
+        """Reveal the already-playing full-opacity layer beneath the outgoing one."""
+        try:
+            existing = self._dissolve_filter(source)
+            if not existing:
+                created = self.client.call("CreateSourceFilter", {
+                    "sourceName": source, "filterName": _DISSOLVE_FILTER,
+                    "filterKind": _DISSOLVE_KIND, "filterSettings": {"opacity": 1.0},
                 })
-                # 验证 seek 生效：增加等待到 50ms 并使用 uncached 回读
-                time.sleep(0.05)
-                try:
-                    status = self.client.query_uncached("GetMediaInputStatus", {"inputName": source_name})
-                    cursor = status.get("mediaCursor", -1)
-                    if cursor > 50:  # 如果 cursor 远大于 50ms，说明 seek 可能未生效
-                        print(f"[ObsDirector] WARNING: Seek verification cursor={cursor}ms, may not be at frame 0")
-                except Exception:
-                    pass
-            except Exception as e:
-                print(f"[ObsDirector] WARNING: SetMediaInputCursor failed: {e}")
+                if not created.accepted:
+                    return False  # A safe hard cut is still available.
+            elif existing.get("filterKind") != _DISSOLVE_KIND or not existing.get("filterEnabled"):
+                return False  # Do not take over an unrelated or manually disabled filter.
+            start = time.monotonic()
+            for step in range(1, _DISSOLVE_STEPS):
+                due = start + step * _DISSOLVE_SECONDS / _DISSOLVE_STEPS
+                time.sleep(max(0.0, due - time.monotonic()))
+                if not self._set_dissolve_opacity(source, 1.0 - step / _DISSOLVE_STEPS).accepted:
+                    break  # Finish with a hard cut; the incoming source is already safe.
+            due = start + _DISSOLVE_SECONDS
+            time.sleep(max(0.0, due - time.monotonic()))
+            return True
+        except (ObsUnavailable, OSError, RuntimeError):
+            return False
 
-            self.client.call("TriggerMediaInputAction", {"inputName": source_name, "mediaAction": MEDIA_PAUSE})
-            self.client.call("SetSourceRender", {"source": source_name, "render": False})
-            # 显式设置音量 -60dB 并验证，确保预热结束时状态确定，防止残留音量泄露
-            self._set_volume_with_retry(source_name, -60.0, verify=True)
+    def _keep_below(self, standby: str, on_air: str) -> ObsReceipt:
+        """Keep the loading slot behind the on-air frame until handoff."""
+        items = _READ.query("GetSceneItemList", {"sceneName": SCENE_AI_LIVE})
+        by_name = {item.get("sourceName"): item for item in items.get("sceneItems", [])}
+        new = by_name.get(standby, {})
+        old = by_name.get(on_air, {})
+        new_index, old_index = new.get("sceneItemIndex"), old.get("sceneItemIndex")
+        if not all(type(value) is int for value in (new.get("sceneItemId"), new_index, old_index)):
+            return ObsReceipt(False, "OBS did not report both media scene item indices")
+        if new_index < old_index:
+            return ObsReceipt(True, "Standby is behind the on-air item")
+        return self.client.call("SetSceneItemIndex", {
+            "sceneName": SCENE_AI_LIVE,
+            "sceneItemId": new["sceneItemId"],
+            "sceneItemIndex": old_index,
+        })
 
-        self.loaded[0 if not self.dual_buffer else self.standby()] = clip_path
+    def prepare(self, clip_path: str, loop: bool = False) -> ObsReceipt:
+        """Load the next file into the hidden standby scene item."""
+        if not self.dual_buffer:
+            return self._prepare_single_buffer(clip_path)
+        slot = self.standby()
+        source = self.slots[slot]
+        hidden = self.set_slot_visible(source, False)
+        if not hidden.accepted:
+            return hidden
+        self._set_volume_with_retry(source, -60.0, verify=True)
+        receipt = self.client.call("SetInputSettings", {
+            "inputName": source,
+            "inputSettings": {"local_file": clip_path, "looping": loop,
+                              "clear_on_media_end": False, "close_when_inactive": False,
+                              "restart_on_activate": False},
+        })
+        if receipt.accepted:
+            self.loaded[slot] = clip_path
         return receipt
 
     def _prepare_single_buffer(self, clip_path: str) -> ObsReceipt:
         receipt = self.client.call("SetInputSettings", {
             "inputName": self.media_source,
-            "inputSettings": {"local_file": clip_path, "loop": False},
+            "inputSettings": {"local_file": clip_path, "looping": False, "clear_on_media_end": False},
         })
         if receipt.accepted:
             self.loaded[0] = clip_path
@@ -690,19 +750,10 @@ class ObsDirector:
         return False
 
     def _switch_dual_buffer(self, clip_path: str) -> ObsReceipt:
-        """真正的 A/B 双缓冲无缝切换：零黑帧、零重影、音频平滑。
-
-        核心时序（零容忍版本）：
-        1. 预热阶段已完成：standby 槽已解码首帧、seek到0ms、静音(-60dB)、隐藏(render=False)
-        2. 切换前强制新源静音(-60dB)并验证，防止 MEDIA_PLAY 瞬间音频泄露
-        3. 启动新槽播放（从预热的精确首帧继续，音频已静音）
-        4. 关键：等待新源进入 PLAYING 状态并验证首帧就绪（最长 800ms）
-        5. 瞬时视频硬切：同一帧发送两条 render 指令
-           - SetSourceRender(old, False)  # 隐藏旧
-           - SetSourceRender(new, True)   # 显示新（此时已有有效首帧）
-        6. 纯音频交叉淡化（旧 0→-60，新 -60→0），全步进验证
-        7. 结束：旧静音隐藏，新满量程显示，最终验证新源音量为 0dB
-        """
+        """Restart the newly visible media input before retiring the previous one."""
+        on_air = self.ensure_on_air_visible()
+        if not on_air.accepted:
+            return on_air
         slot = self.standby()
         if self.loaded.get(slot) != clip_path:
             prepared = self.prepare(clip_path)
@@ -713,49 +764,61 @@ class ObsDirector:
         old_source = self.slots[old]
         new_source = self.slots[slot]
 
-        # 关键修复：先强制新源静音(-60dB)并验证，再启动播放
-        # 这防止了 MEDIA_PLAY 与 _crossfade_audio 的竞态条件
-        # 此时新源仍隐藏(render=False)，静音播放不会被听到
+        reset = self.reset_dissolve(new_source)
+        if not reset.accepted:
+            return reset
+        layered = self._keep_below(new_source, old_source)
+        if not layered.accepted:
+            return layered
         self._set_volume_with_retry(new_source, -60.0, verify=True)
-        self.client.call("TriggerMediaInputAction", {"inputName": new_source, "mediaAction": MEDIA_PLAY})
-
-        # 关键修复：等待新源进入 PLAYING 状态，确保首帧已解码就绪
-        # 这消除了 render 切换时新源尚无有效帧导致的黑帧/重影
-        # 关键：使用 uncached 查询，避免读到 1 秒前的缓存状态
+        shown = self.set_slot_visible(new_source, True)
+        if not shown.accepted:
+            return shown
+        started = self.client.call("TriggerMediaInputAction", {
+            "inputName": new_source, "mediaAction": MEDIA_RESTART,
+        })
+        if not started.accepted:
+            self.set_slot_visible(new_source, False)
+            return started
         deadline = time.monotonic() + _SWITCH_PLAY_TIMEOUT
-        playing_confirmed = False
+        last_cursor = None
         while time.monotonic() < deadline:
             try:
                 status = self.client.query_uncached("GetMediaInputStatus", {"inputName": new_source})
-                if status.get("mediaState") == MEDIA_PLAYING:
-                    # 进一步验证：检查 cursor 是否在合理范围（首帧附近）
-                    cursor = status.get("mediaCursor", -1)
-                    if cursor >= 0 and cursor < 100:  # 100ms 内视为首帧就绪（收紧）
-                        playing_confirmed = True
+                cursor = status.get("mediaCursor")
+                if status.get("mediaState") == MEDIA_PLAYING and type(cursor) is int and cursor >= 0:
+                    if last_cursor is not None and cursor > last_cursor:
                         break
-                    elif cursor >= 100:
-                        print(f"[ObsDirector] WARNING: New source cursor={cursor}ms, not at frame 0, may cause ghosting")
-            except Exception:
+                    last_cursor = cursor
+            except (ObsUnavailable, OSError, RuntimeError):
                 pass
-            time.sleep(0.01)
+            time.sleep(_PREWARM_POLL_INTERVAL)
+        else:
+            self.set_slot_visible(new_source, False)
+            return ObsReceipt(False, f"OBS media cursor did not advance: {new_source}")
 
-        if not playing_confirmed:
-            print(f"[ObsDirector] WARNING: Switch play timeout for {new_source}, proceeding with render cut")
-
-        # 瞬时视频硬切：同一帧发送两条 render 指令，OBS 同帧处理，零黑帧
-        # 此时新源已确认 PLAYING 且首帧就绪，render=True 立即显示有效画面
-        self.client.call("SetSourceRender", {"source": old_source, "render": False})
-        self.client.call("SetSourceRender", {"source": new_source, "render": True})
-
-        # 纯音频交叉淡化（视频已切完，仅音频平滑）
-        # _crossfade_audio 内部会强制重置 old=0dB, new=-60dB 再渐变，全步进验证
-        self._crossfade_audio(old, slot)
-
-        # 状态更新
+        # At EOF there is no outgoing audio to fade. Do not hold the old frame
+        # while we send and read back multiple volume commands.
+        try:
+            old_state = self.client.query_uncached(
+                "GetMediaInputStatus", {"inputName": old_source}
+            ).get("mediaState")
+        except (ObsUnavailable, OSError, RuntimeError):
+            old_state = None
+        if old_state != MEDIA_ENDED:
+            self._crossfade_audio(old, slot)
+        else:
+            self._set_volume_with_retry(new_source, 0.0, verify=False)
+        faded = self._dissolve_out(old_source)
+        hidden = self.set_slot_visible(old_source, False)
+        if not hidden.accepted:
+            restored = self._set_dissolve_opacity(old_source, 1.0) if faded else ObsReceipt(True, "")
+            if restored.accepted and self.set_slot_visible(old_source, True).accepted:
+                self.set_slot_visible(new_source, False)
+                self._set_volume_with_retry(old_source, 0.0)
+            return hidden
         self.active = slot
-        return ObsReceipt(True,
-                          f"A/B dual-buffer switch -> {new_source} "
-                          f"(video_cut+in_audio_crossfade={self.fade_ms}ms, seamless, play_confirmed={playing_confirmed})")
+        return ObsReceipt(True, f"A/B switch -> {new_source}")
 
     def _switch_single_buffer(self, clip_path: str) -> ObsReceipt:
         """单缓冲回退：SetInputSettings + RESTART（会重建解码器，有黑帧风险）。
@@ -764,7 +827,7 @@ class ObsDirector:
         """
         receipt = self.client.call("SetInputSettings", {
             "inputName": self.media_source,
-            "inputSettings": {"local_file": clip_path, "loop": False},
+            "inputSettings": {"local_file": clip_path, "looping": False, "clear_on_media_end": False},
         })
         if not receipt.accepted:
             return receipt

@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
+import requests
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
@@ -224,6 +225,46 @@ def create_app(
 
     async def _dispatch_root(request: Request) -> Response:
         return await _dispatch(request, "")
+
+    @app.api_route("/api/console/dyhub/{action:path}", methods=["GET", "POST"])
+    async def dyhub_local(request: Request, action: str) -> Response:
+        # Fixed local target; never accept an upstream URL, cookies or headers.
+        allowed = {("GET", "stats"), ("GET", "rooms"), ("GET", "webhooks"),
+                   ("POST", "rooms/connect")}
+        tid = uuid.uuid4().hex
+        if (request.method, action) not in allowed:
+            return envelope_err(404, "unsupported DyHub operation", tid)
+        payload = None
+        if request.method == "POST":
+            origin = request.headers.get("origin")
+            if origin and origin not in {"http://127.0.0.1:8765", "http://127.0.0.1:5173",
+                                         "http://localhost:8765", "http://localhost:5173"}:
+                return envelope_err(403, "unsupported DyHub request origin", tid)
+            if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
+                return envelope_err(415, "JSON required", tid)
+            try:
+                data = await request.json()
+                room_id = data.get("roomId") if isinstance(data, dict) else None
+            except ValueError:
+                room_id = None
+            if not isinstance(room_id, str) or not room_id.isascii() or not room_id.isdigit() or len(room_id) > 32:
+                return envelope_err(422, "invalid DyHub room ID", tid)
+            payload = {"roomId": room_id}
+
+        def call():
+            with requests.Session() as client:
+                client.trust_env = False
+                return client.request(request.method, f"http://127.0.0.1:8757/api/{action}",
+                                      json=payload, timeout=(1, 25 if payload else 2),
+                                      allow_redirects=False)
+        try:
+            result = await asyncio.to_thread(call)
+        except requests.RequestException:
+            return envelope_err(503, "DyHub 本地服务不可用（8757）", tid)
+        if 300 <= result.status_code < 400:
+            return envelope_err(502, "unexpected DyHub redirect", tid)
+        return Response(content=result.content, status_code=result.status_code,
+                        media_type="application/json", headers={"Cache-Control": "no-store"})
 
     app.add_api_route("/api/{path:path}", _dispatch, methods=_METHODS)
     app.add_api_route("/api", _dispatch_root, methods=_METHODS)

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, get, post } from '../lib/api';
+import { connectWithRetry } from '../lib/reconnectingSocket';
 import type {
   EventPayload,
   ModeSnapshot,
@@ -173,8 +174,7 @@ interface DyhubRoomList {
 }
 
 async function dyhubRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const base = `${window.location.protocol}//${window.location.hostname}:8757`;
-  const response = await fetch(`${base}${path}`, {
+  const response = await fetch(path.replace(/^\/api\//, '/api/console/dyhub/'), {
     ...init,
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
   });
@@ -245,6 +245,11 @@ export function ConsoleB({
   const lastDispatchAtRef = useRef<number>(Date.now());
   const lastEventIdRef = useRef('');
   const safeRef = useRef(false);
+  const followingObsRef = useRef(false);
+  const obsClockRef = useRef<{
+    clipId: string; position: number; receivedAt: number; playing: boolean;
+  } | null>(null);
+  const pendingObsClipRef = useRef('');
   const sceneConfiguredRef = useRef(true);
   const skuFilterRef = useRef('');
   const allClipsRef = useRef<PreviewClip[]>([]);
@@ -307,8 +312,23 @@ export function ConsoleB({
     video.load(); // 触发预加载，不播放
   }, []);
 
+  const syncObsPosition = useCallback((video: HTMLVideoElement, clipId: string, force = false) => {
+    const clock = obsClockRef.current;
+    if (!clock || clock.clipId !== clipId || !Number.isFinite(video.duration) || video.duration <= 0) {
+      return null;
+    }
+    const elapsed = clock.playing ? (performance.now() - clock.receivedAt) / 1000 : 0;
+    const target = Math.min(Math.max(0, video.duration - 0.05), clock.position + elapsed);
+    if (force || Math.abs(video.currentTime - target) > 0.35) {
+      video.currentTime = target;
+    }
+    return clock.playing;
+  }, []);
+
   const playClip = useCallback((nextClipId: string, reason: string): boolean => {
-    if (!nextClipId || safeRef.current) return false;
+    // OBS may still be on air after B restarts in SAFE. Mirroring a
+    // confirmed stream is read-only; keep blocking local playout in SAFE.
+    if (!nextClipId || (safeRef.current && reason !== 'obs.follow')) return false;
     const slot = 1 - activeSlotRef.current;
     const video = videoRefs.current[slot];
     if (!video) return false;
@@ -318,12 +338,26 @@ export function ConsoleB({
     let settled = false;
     let fallbackTimer: number | null = null;
 
-    const commit = () => {
+    const commit = async () => {
       if (settled || token !== switchTokenRef.current) return;
       settled = true;
       if (fallbackTimer !== null) window.clearTimeout(fallbackTimer);
+      video.removeEventListener('canplay', commit);
+      video.muted = true;
+      try {
+        const obsPlaying = reason === 'obs.follow' ? syncObsPosition(video, nextClipId, true) : null;
+        if (obsPlaying === false) video.pause();
+        else await video.play();
+      } catch (caught) {
+        if (token === switchTokenRef.current) {
+          if (reason === 'obs.follow') pendingObsClipRef.current = '';
+          setError(`网页预览播放失败：${caught instanceof Error ? caught.message : String(caught)}`);
+        }
+        return;
+      }
+      if (token !== switchTokenRef.current) return;
+      if (reason === 'obs.follow') pendingObsClipRef.current = '';
       const previousSlot = activeSlotRef.current;
-      void video.play().catch(() => {});
       // 瞬时切换 activeSlot：OBS 端已完成视频硬切 + 音频 120ms 交叉淡化
       // 前端仅需同步 activeSlot 状态，CSS 处理不透明度硬切（无 transition）
       activeSlotRef.current = slot;
@@ -335,7 +369,7 @@ export function ConsoleB({
         preloadClipIdRef.current = '';
       }
       setLiveItems((current) => current.map((item) => (
-        item.scheduled === nextClipId && item.status === 'queued'
+        (!safeRef.current || reason !== 'obs.follow') && item.scheduled === nextClipId && item.status === 'queued'
           ? { ...item, status: 'playing' as const }
           : item
       )));
@@ -369,7 +403,7 @@ export function ConsoleB({
     // 缩短 fallback 到 800ms（预加载机制下大概率不会触发）
     fallbackTimer = window.setTimeout(commit, 800);
     return true;
-  }, [appendLog, preloadNextClip]);
+  }, [appendLog, preloadNextClip, syncObsPosition]);
 
   const advancePlayback = useCallback(() => {
     const pending = queueRef.current.shift();
@@ -392,7 +426,7 @@ export function ConsoleB({
     setLiveItems((current) => current.map((item) => (
       item.status === 'playing' ? { ...item, status: 'played' as const } : item
     )));
-    advancePlayback();
+    if (!followingObsRef.current) advancePlayback();
   }, [advancePlayback]);
 
   const enqueuePlay = useCallback((item: { clipId: string; reason: string; eventId?: string }) => {
@@ -402,6 +436,8 @@ export function ConsoleB({
       lastEventIdRef.current = item.eventId;
     }
     lastDispatchAtRef.current = Date.now();
+    // Scheduler acceptance is not confirmation that OBS played this clip.
+    if (followingObsRef.current) return;
     if (!currentClipIdRef.current) {
       playClip(item.clipId, item.reason);
       return;
@@ -438,6 +474,64 @@ export function ConsoleB({
       setError(caught instanceof ApiError ? caught.message : String(caught));
     }
   }, [playClip]);
+
+  useEffect(() => {
+    let alive = true;
+    let running = false;
+    const followObs = async () => {
+      if (running) return;
+      running = true;
+      try {
+        const snapshot = await get<ModeSnapshot>('/api/stream/status');
+        if (!alive) return;
+        setStream(snapshot);
+        if (snapshot.streaming === null) return;
+        const wasFollowing = followingObsRef.current;
+        followingObsRef.current = snapshot.streaming;
+        if (!snapshot.streaming) {
+          obsClockRef.current = null;
+          pendingObsClipRef.current = '';
+          if (wasFollowing) {
+            const current = videoRefs.current[activeSlotRef.current];
+            if (current?.ended) advancePlayback();
+          }
+          return;
+        }
+        queueRef.current = [];
+        const clipId = snapshot.current_clip?.trim() ?? '';
+        const cursor = snapshot.media_cursor_ms;
+        const state = snapshot.media_state;
+        obsClockRef.current = typeof cursor === 'number' && Number.isFinite(cursor) && cursor >= 0 &&
+          (state === 'OBS_MEDIA_STATE_PLAYING' || state === 'OBS_MEDIA_STATE_PAUSED' || state === 'OBS_MEDIA_STATE_ENDED')
+          ? { clipId, position: cursor / 1000, receivedAt: performance.now(), playing: state === 'OBS_MEDIA_STATE_PLAYING' }
+          : null;
+        if (!clipId || pendingObsClipRef.current === clipId ||
+            !allClipsRef.current.some((clip) => clip.clip_id === clipId)) return;
+        const current = videoRefs.current[activeSlotRef.current];
+        if (currentClipIdRef.current !== clipId || (current?.ended && !obsClockRef.current)) {
+          pendingObsClipRef.current = clipId;
+          if (!playClip(clipId, 'obs.follow')) pendingObsClipRef.current = '';
+        } else if (current) {
+          const playing = syncObsPosition(current, clipId, current.ended);
+          if (playing === false) current.pause();
+          if (playing === true && current.paused && current.duration - current.currentTime > 0.1) {
+            current.muted = true;
+            void current.play().catch(() => { /* retry on the next OBS sample */ });
+          }
+        }
+      } catch {
+        // A polling failure is not evidence that OBS stopped.
+      } finally {
+        running = false;
+      }
+    };
+    void followObs();
+    const timer = window.setInterval(() => { void followObs(); }, 1000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [advancePlayback, playClip, syncObsPosition]);
 
   useEffect(() => {
     skuFilterRef.current = skuFilter;
@@ -537,44 +631,40 @@ export function ConsoleB({
     };
     void bootstrap();
     const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    const socket = new WebSocket(`${scheme}://${window.location.hostname}:8766/ws`);
-    setBCoreState('连接中');
-    socket.onopen = () => { if (alive) setBCoreState('已连接'); };
-    socket.onerror = () => { if (alive) setBCoreState('连接失败'); };
-    socket.onclose = () => {
-      if (!alive) return;
-      setBCoreState((current) => current === '连接失败' ? current : '已断开');
-    };
-    socket.onmessage = (event: MessageEvent<string>) => {
-      const frame = parsePlaybackFrame(event.data);
-      if (!frame) return;
-      if (frame.kind === 'play') {
-        const clip = frame.data['clip_id'];
-        const eventId = frame.data['event_id'];
-        const clipIdValue = typeof clip === 'string' ? clip : '';
-        if (clipIdValue) {
-          enqueuePlay({
-            clipId: clipIdValue,
-            reason: 'event.play',
-            eventId: typeof eventId === 'string' ? eventId : undefined,
-          });
-          markScheduled(typeof eventId === 'string' ? eventId : '', clipIdValue);
-          return;
+    const disconnect = connectWithRetry(
+      `${scheme}://${window.location.hostname}:8766/ws`,
+      (state) => setBCoreState({ connecting: '连接中', connected: '已连接', reconnecting: '重连中' }[state]),
+      (event) => {
+        const frame = parsePlaybackFrame(event.data);
+        if (!frame) return;
+        if (frame.kind === 'play') {
+          const clip = frame.data['clip_id'];
+          const eventId = frame.data['event_id'];
+          const clipIdValue = typeof clip === 'string' ? clip : '';
+          if (clipIdValue) {
+            enqueuePlay({
+              clipId: clipIdValue,
+              reason: 'event.play',
+              eventId: typeof eventId === 'string' ? eventId : undefined,
+            });
+            markScheduled(typeof eventId === 'string' ? eventId : '', clipIdValue);
+            return;
+          }
         }
-      }
-      const state = frame.data['state'];
-      const message = frame.data['message'];
-      appendLog({
-        type: frame.kind,
-        clip_id: typeof frame.data['clip_id'] === 'string' ? frame.data['clip_id'] : undefined,
-        state: typeof state === 'string' ? state : undefined,
-        message: typeof message === 'string' ? message : undefined,
-        at: Date.now(),
-      });
-    };
+        const state = frame.data['state'];
+        const message = frame.data['message'];
+        appendLog({
+          type: frame.kind,
+          clip_id: typeof frame.data['clip_id'] === 'string' ? frame.data['clip_id'] : undefined,
+          state: typeof state === 'string' ? state : undefined,
+          message: typeof message === 'string' ? message : undefined,
+          at: Date.now(),
+        });
+      },
+    );
     return () => {
       alive = false;
-      socket.close();
+      disconnect();
     };
   }, [appendLog, enqueuePlay, markScheduled, refresh]);
 
@@ -712,7 +802,7 @@ export function ConsoleB({
 
   useEffect(() => {
     const timer = window.setInterval(() => {
-      if (safeRef.current) return;
+      if (safeRef.current || followingObsRef.current) return;
       if (!shouldTriggerColdField(lastDispatchAtRef.current, Date.now(), COLD_FIELD_TIMEOUT_MS)) return;
       const next = pickColdFieldClip(clipsRef.current, currentClipIdRef.current);
       if (!next) return;
@@ -839,11 +929,11 @@ export function ConsoleB({
     setBusy(true);
     setError('');
     try {
-      const result = await post<{ streaming?: boolean }>('/api/stream/stop', {
+      const result = await post<{ streaming?: boolean | null }>('/api/stream/stop', {
         request_id: `web-stream-stop-${Date.now()}`,
       });
       appendLog({ type: 'stream.stop', message: JSON.stringify(result), at: Date.now() });
-      setStream((prev) => prev ? { ...prev, streaming: result.streaming === true } : prev);
+      setStream((prev) => prev ? { ...prev, streaming: result.streaming ?? null } : prev);
       await refresh();
       await onModeChanged();
     } catch (caught) {
@@ -1011,7 +1101,7 @@ export function ConsoleB({
           </div>
           {liveNote ? <p className="hint">{liveNote}</p> : null}
           {bCoreState !== '已连接' ? (
-            <p className="hint">B-core WS 8766 未连通时调度结果无法回传，事件会停在待调度。</p>
+            <p className="hint">正在尝试连接 B-core WS 8766。断线期间未收到结果的事件可能仍显示「待调度」。</p>
           ) : null}
           <div className="timeline-filters">
             <select aria-label="来源筛选" value={sourceFilter}
@@ -1065,7 +1155,7 @@ export function ConsoleB({
           <Card title="OBS 推流控制">
             <div className="stat-grid">
               <Stat label="mode" value={stream?.mode ?? '—'} />
-              <Stat label="streaming" value={stream?.streaming ? '推流中' : '未推流'} />
+              <Stat label="streaming" value={stream?.streaming === true ? '推流中' : stream?.streaming === false ? '未推流' : '状态未知'} />
               <Stat label="endpoint" value={stream?.rtmp_endpoint_redacted || '—'} />
             </div>
             {stream?.last_error ? <p className="hint">{stream.last_error}</p> : null}
@@ -1073,7 +1163,7 @@ export function ConsoleB({
               <button
                 className="btn primary"
                 type="button"
-                disabled={busy || stream?.streaming === true}
+                disabled={busy || stream?.streaming !== false}
                 onClick={() => void startStream()}
               >
                 开始推流

@@ -19,7 +19,7 @@ export function DyhubPage() {
     const timer = window.setTimeout(() => controller.abort(), CHECK_TIMEOUT_MS);
     setStatus('checking');
 
-    fetch(`${dyhubBase()}/api/stats`, { signal: controller.signal })
+    fetch('/api/console/dyhub/stats', { signal: controller.signal })
       .then((response) => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         if (alive) setStatus('ready');

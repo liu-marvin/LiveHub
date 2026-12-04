@@ -37,3 +37,58 @@ def test_query_reports_connect_failure_with_op(monkeypatch: pytest.MonkeyPatch) 
 
     with pytest.raises(RuntimeError, match="GetStreamStatus failed"):
         obs_client.RestrictedObsClient().query("GetStreamStatus")
+
+
+def test_status_and_media_requests_are_serialized() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    first_entered = Event()
+    second_attempted = Event()
+    second_entered = Event()
+    release_first = Event()
+
+    class FakeClient:
+        def send(self, op, *_args, **_kwargs):
+            if op == "GetStreamStatus":
+                first_entered.set()
+                assert release_first.wait(3)
+                return {"outputActive": True}
+            second_entered.set()
+            return {"mediaState": "OBS_MEDIA_STATE_ENDED"}
+
+    client = obs_client._V5()
+    client._client = FakeClient()
+
+    def check_media():
+        second_attempted.set()
+        return client.uncached_call("GetMediaInputStatus", {"inputName": "media"})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        stream = pool.submit(client.call, "GetStreamStatus")
+        try:
+            assert first_entered.wait(2)
+            media = pool.submit(check_media)
+            assert second_attempted.wait(2)
+            assert not second_entered.wait(0.1)
+        finally:
+            release_first.set()
+        assert stream.result()["responseData"] == {"outputActive": True}
+        assert media.result()["responseData"] == {"mediaState": "OBS_MEDIA_STATE_ENDED"}
+
+
+def test_obs_rejection_keeps_transport() -> None:
+    from obsws_python.error import OBSSDKRequestError
+
+    class FakeClient:
+        def send(self, op, *_args, **_kwargs):
+            if op == "StartStream":
+                raise OBSSDKRequestError(op, 500, "already streaming")
+            return {"outputActive": True}
+
+    client = obs_client._V5()
+    transport = FakeClient()
+    client._client = transport
+    assert client.call("StartStream")["requestStatus"]["result"] == 0
+    assert client._client is transport
+    assert client.call("GetStreamStatus")["responseData"]["outputActive"] is True

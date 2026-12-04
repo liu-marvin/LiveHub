@@ -79,6 +79,7 @@ def test_ab_switch_call_order() -> None:
                 return {"inputVolumeDb": self.volumes.get(source, 0.0)}
             if op == "GetMediaInputStatus":
                 source = payload.get("inputName", "媒体-A") if payload else "媒体-A"
+                self.cursors[source] = self.cursors.get(source, 0) + 40
                 return {"mediaState": self.media_states.get(source, "OBS_MEDIA_STATE_PLAYING"),
                         "mediaCursor": self.cursors.get(source, 0)}
             if op == "SetInputVolume":
@@ -89,7 +90,7 @@ def test_ab_switch_call_order() -> None:
             if op == "TriggerMediaInputAction":
                 source = payload.get("inputName") if payload else "媒体-A"
                 action = payload.get("mediaAction") if payload else ""
-                if action == "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PLAY":
+                if action == obs_client.MEDIA_RESTART:
                     self.media_states[source] = "OBS_MEDIA_STATE_PLAYING"
                 elif action == "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PAUSE":
                     self.media_states[source] = "OBS_MEDIA_STATE_PAUSED"
@@ -110,16 +111,19 @@ def test_ab_switch_call_order() -> None:
                 return {"scenes": [{"sceneName": "AI_LIVE"}, {"sceneName": "SAFE"}]}
             if op == "GetSceneItemList":
                 return {"sceneItems": [
-                    {"sourceName": "媒体-A", "sourceType": "OBS_SOURCE_TYPE_INPUT", "sceneItemEnabled": True},
-                    {"sourceName": "媒体-B", "sourceType": "OBS_SOURCE_TYPE_INPUT", "sceneItemEnabled": True},
+                    {"sourceName": "媒体-A", "sceneItemId": 1, "sceneItemIndex": 0, "sourceType": "OBS_SOURCE_TYPE_INPUT", "sceneItemEnabled": True},
+                    {"sourceName": "媒体-B", "sceneItemId": 2, "sceneItemIndex": 1, "sourceType": "OBS_SOURCE_TYPE_INPUT", "sceneItemEnabled": True},
                 ]}
             if op == "GetMediaInputStatus":
                 source = payload.get("inputName", "媒体-A") if payload else "媒体-A"
+                self.cursors[source] = self.cursors.get(source, 0) + 40
                 return {"mediaState": self.media_states.get(source, "OBS_MEDIA_STATE_PLAYING"),
                         "mediaCursor": self.cursors.get(source, 0)}
             if op == "GetInputVolume":
                 source = payload.get("inputName", "媒体-A") if payload else "媒体-A"
                 return {"inputVolumeDb": self.volumes.get(source, 0.0)}
+            if op == "GetSourceFilterList":
+                return {"filters": []}
             if op == "GetInputSettings":
                 return {"inputSettings": {"local_file": "clips/a.mp4"}}
             raise AssertionError(f"unexpected query: {op}")
@@ -150,29 +154,16 @@ def test_ab_switch_call_order() -> None:
         assert receipt.accepted is True and director.active == 1
 
         ops = [op for op, _ in calls]
-        # 验证关键操作都存在（顺序可能因验证重试而变化，只检查存在性和相对顺序）
-        assert "SetInputSettings" in ops
-        assert "SetSourceRender" in ops
-        assert "SetInputVolume" in ops
-        assert "TriggerMediaInputAction" in ops
-        assert "GetInputVolume" in ops
+        visibility = [payload for op, payload in calls if op == "SetSceneItemEnabled"]
+        assert [(item["sceneItemId"], item["sceneItemEnabled"]) for item in visibility] == [
+            (2, False), (2, True), (1, False),
+        ]
+        assert "SetSourceRender" not in ops
+        assert ("TriggerMediaInputAction", {
+            "inputName": "媒体-B", "mediaAction": obs_client.MEDIA_RESTART,
+        }) in calls
         assert "GetMediaInputStatus" in ops
-        assert "SetMediaInputCursor" in ops
-
-        # prepare 阶段：SetInputSettings -> SetSourceRender(True) -> SetInputVolume(-60) -> PLAY -> GetMediaInputStatus轮询 -> SetMediaInputCursor -> PAUSE -> SetSourceRender(False) -> SetInputVolume(-60验证)
-        # switch 阶段：SetInputVolume(-60验证) -> PLAY(new) -> GetMediaInputStatus轮询 -> SetSourceRender(旧False) -> SetSourceRender(新True) -> crossfade (4步 SetInputVolume + 验证) -> 终态修正 -> 最终验证
-
-        # 至少有 2 次 SetSourceRender (prepare开启, prepare关闭, switch关闭旧, switch开启新 = 4次)
-        renders = [i for i, op in enumerate(ops) if op == "SetSourceRender"]
-        assert len(renders) >= 4
-
-        # 至少有多次 SetInputVolume (prepare静音, prepare验证, switch验证, crossfade 4步x2验证, 终态修正2次, 最终验证 = 10+次)
-        volume_calls = [i for i, op in enumerate(ops) if op == "SetInputVolume"]
-        assert len(volume_calls) >= 10
-
-        # 至少有 2 次 TriggerMediaInputAction (prepare PLAY, prepare PAUSE, switch PLAY = 3次)
-        play_calls = [i for i, op in enumerate(ops) if op == "TriggerMediaInputAction"]
-        assert len(play_calls) >= 3
+        assert "SetInputVolume" in ops
 
         # 验证最终状态：新槽激活
         assert director.active == 1

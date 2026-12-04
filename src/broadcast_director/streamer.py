@@ -14,6 +14,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
+from functools import wraps
 from pathlib import Path
 from typing import Any, Callable
 
@@ -29,11 +30,6 @@ from .obs_client import (
     ObsReceipt,
     ObsUnavailable,
     RestrictedObsClient,
-    _PREWARM_TIMEOUT,
-    _PREWARM_POLL_INTERVAL,
-    _SWITCH_PLAY_TIMEOUT,
-    MEDIA_PLAY,
-    MEDIA_PAUSE,
     MEDIA_RESTART,
     MEDIA_ENDED,
     MEDIA_PLAYING,
@@ -43,8 +39,10 @@ LIVE = "live"
 UNCONFIGURED = "unconfigured"
 MAX_RESTART = 3
 RESTART_COOLDOWN_MS = 3000
-_TICK_MS = 1000
-_SUPERVISE_EVERY_TICKS = 3  # 1000ms * 3 = 3s，保持原有推流重启冷却
+# End-of-media detection is on the playback path; a 1s tick leaves a visible
+# frozen tail before the standby slot starts. Keep reconnect on its own cadence.
+_MEDIA_WATCH_INTERVAL_S = 0.15
+_STREAM_SUPERVISE_INTERVAL_S = 3.0
 # 换 local_file + RESTART 会重建 ffmpeg 解码器并重置音视频时钟，
 # 冷却窗口覆盖首帧解码/渲染，避免短时间内重复重启造成前几秒循环播放。
 MIN_SWITCH_INTERVAL_MS = 3000
@@ -255,13 +253,16 @@ def _clip_path(bundles_dir: Path, active: dict | None, clip_id: str) -> Path | N
     return None
 
 
-def _obs_streaming() -> bool:
+def _obs_streaming() -> bool | None:
     try:
-        return bool(_READ.query("GetStreamStatus").get("outputActive"))
+        active = _READ.query("GetStreamStatus").get("outputActive")
+        if not isinstance(active, bool):
+            raise RuntimeError("GetStreamStatus did not return a boolean outputActive")
+        return active
     except (ObsUnavailable, OSError, RuntimeError) as exc:
         with _RUNTIME.lock:
             _RUNTIME.last_error = f"OBS stream status failed: {exc}"
-        return False
+        return None
 
 
 def _is_media_playing() -> bool:
@@ -301,6 +302,16 @@ def _get_clip_interruptible(bundles_dir: Path, active: dict | None, clip_id: str
     return False
 
 
+def _serialize_playout(operation):
+    """Serialize scene changes and slot ownership across API and watchdog threads."""
+    @wraps(operation)
+    def run(*args, **kwargs):
+        with _RUNTIME.lock:
+            return operation(*args, **kwargs)
+    return run
+
+
+@_serialize_playout
 def switch_clip(clip_id: str, bundles_dir: Path, active: dict | None,
                 request_id: str) -> dict[str, Any]:
     """事件驱动的媒体源切换：使用 A/B 双缓冲导演器实现无缝切换。
@@ -375,15 +386,12 @@ def _wait_streaming(expected: bool, *, timeout_s: float = 2.0) -> bool:
     return _obs_streaming() is expected
 
 
+@_serialize_playout
 def play(clip_id: str, bundles_dir: Path, active: dict | None,
          request_id: str, *, is_restart: bool = False) -> dict[str, Any]:
     """把切片写入 OBS 媒体源并启动 OBS 推流（零黑帧、零重影版本）。
 
-    首播流程：
-    1. 槽位 0 加载首片并完整预热（同 prepare 逻辑：seek 0ms → PAUSE → render=False）
-    2. 预加载下一片到槽位 1（prepare 完整流程）
-    3. 启动推流并切场景
-    4. 槽位 0 恢复播放：render=True + volume=0dB + PLAY（从精确首帧开始，无黑帧）
+    加载首个媒体源、启动推流并显式启动首片。
     """
     with _RUNTIME.lock:
         entry = {"request_id": request_id, "clip_id": clip_id, "at_ms": wall_ms()}
@@ -398,106 +406,55 @@ def play(clip_id: str, bundles_dir: Path, active: dict | None,
             _RUNTIME.last_error = str(exc)
             return {"accepted": False, "error": str(exc)}
 
-    # 使用 ObsDirector 预加载并播放首个切片
-    director = _get_director()
-    # 双缓冲模式：首片加载到激活槽位(0)并完整预热；同时预加载下一片到 standby(1)
-    # 单缓冲模式已在 _get_director() 中被拒绝（fail-fast），此处仅处理双缓冲
+    if _obs_streaming() is None:
+        return {"accepted": False, "error": _RUNTIME.last_error}
 
-    # 1. 首片加载到槽位 0 并完整预热（复用 prepare 逻辑，但最后不隐藏、不静音）
+    director = _get_director()
+    source = director.slots[0] if director.dual_buffer else director.media_source
+    if director.dual_buffer:
+        reset = director.reset_dissolve(source)
+        if not reset.accepted:
+            _RUNTIME.last_error = reset.detail
+            return {"accepted": False, "error": reset.detail}
     prep = director.client.call("SetInputSettings", {
-        "inputName": director.slots[0],
-        "inputSettings": {"local_file": str(path), "loop": False}})
+        "inputName": source,
+        "inputSettings": {"local_file": str(path), "looping": False,
+                          "clear_on_media_end": False, "close_when_inactive": False,
+                          "restart_on_activate": False},
+    })
     if not prep.accepted:
         _RUNTIME.last_error = prep.detail
         return {"accepted": False, "error": prep.detail}
 
-    # 预热：render=True + 静音(-60dB) + PLAY → 解码首帧
-    director.client.call("SetSourceRender", {"source": director.slots[0], "render": True})
-    director._set_volume_with_retry(director.slots[0], -60.0, verify=True)
-    director.client.call("TriggerMediaInputAction", {"inputName": director.slots[0], "mediaAction": MEDIA_PLAY})
-
-    # 等待首帧解码完成（使用与 prepare 相同的超时和轮询参数）
-    # 关键：使用 uncached 查询，避免读到缓存状态
-    deadline = time.monotonic() + _PREWARM_TIMEOUT
-    playing_confirmed = False
-    while time.monotonic() < deadline:
-        try:
-            status = director.client.query_uncached("GetMediaInputStatus", {"inputName": director.slots[0]})
-            if status.get("mediaState") == MEDIA_PLAYING:
-                playing_confirmed = True
-                break
-        except Exception:
-            pass
-        time.sleep(_PREWARM_POLL_INTERVAL)
-
-    if not playing_confirmed:
-        print(f"[Streamer] WARNING: First clip prewarm timeout for {director.slots[0]}")
-
-    # 关键修复：显式 seek 到 0ms（在 PAUSE 之前），确保暂停在精确首帧
-    try:
-        director.client.call("SetMediaInputCursor", {
-            "inputName": director.slots[0],
-            "mediaCursor": 0
-        })
-        # 验证 seek 生效：增加等待到 50ms 并使用 uncached 回读
-        time.sleep(0.05)
-        try:
-            status = director.client.query_uncached("GetMediaInputStatus", {"inputName": director.slots[0]})
-            cursor = status.get("mediaCursor", -1)
-            if cursor > 50:
-                print(f"[Streamer] WARNING: First clip seek verification cursor={cursor}ms")
-        except Exception:
-            pass
-    except Exception as e:
-        print(f"[Streamer] WARNING: SetMediaInputCursor failed for first clip: {e}")
-
-    # 预热完成：PAUSE 在精确首帧，render=False 隐藏
-    director.client.call("TriggerMediaInputAction", {"inputName": director.slots[0], "mediaAction": MEDIA_PAUSE})
-    director.client.call("SetSourceRender", {"source": director.slots[0], "render": False})
-    director._set_volume_with_retry(director.slots[0], -60.0, verify=True)
-
-    # 2. 预加载下一片到 standby 槽位 1（完整 prepare 流程）
-    next_id = _next_clip_id(Path(bundles_dir), active, clip_id)
-    if next_id:
-        next_path = _clip_path(Path(bundles_dir), active, next_id)
-        if next_path:
-            director.prepare(str(next_path))  # 会加载到 standby(1) 并静音预热
-
     # 3. 启动推流并切场景
-    if not _obs_streaming() and not _start_streaming():
-        return {"accepted": False, "error": _RUNTIME.last_error}
-    if not _wait_streaming(True):
-        _RUNTIME.last_error = "OBS did not enter streaming state after StartStream"
-        return {"accepted": False, "error": _RUNTIME.last_error}
+    with _RUNTIME.lock:
+        streaming = _obs_streaming()
+        if streaming is None or (streaming is False and not _start_streaming()):
+            return {"accepted": False, "error": _RUNTIME.last_error}
+        if not _wait_streaming(True):
+            _RUNTIME.last_error = "OBS did not enter streaming state after StartStream"
+            return {"accepted": False, "error": _RUNTIME.last_error}
     scene = _WRITE.call("SetCurrentProgramScene", {"sceneName": SCENE_AI_LIVE})
     if not scene.accepted:
         _RUNTIME.last_error = scene.detail
         return {"accepted": False, "error": scene.detail}
 
-    # 4. 槽位 0 恢复播放：显示 + 恢复音量 + PLAY（从精确首帧开始）
-    director.client.call("SetSourceRender", {"source": director.slots[0], "render": True})
-    director._set_volume_with_retry(director.slots[0], 0.0, verify=True)
-    director.client.call("TriggerMediaInputAction", {"inputName": director.slots[0], "mediaAction": MEDIA_PLAY})
-
-    # 关键修复：等待 PLAYING 状态确认首帧已解码就绪，再标记播放成功
-    # 使用 uncached 查询，避免读到缓存状态
-    deadline = time.monotonic() + _PREWARM_TIMEOUT
-    playing_confirmed = False
-    while time.monotonic() < deadline:
-        try:
-            status = director.client.query_uncached("GetMediaInputStatus", {"inputName": director.slots[0]})
-            if status.get("mediaState") == MEDIA_PLAYING:
-                # 进一步验证：检查 cursor 是否在合理范围（首帧附近）
-                cursor = status.get("mediaCursor", -1)
-                if cursor >= 0 and cursor < 100:
-                    playing_confirmed = True
-                    break
-        except Exception:
-            pass
-        time.sleep(_PREWARM_POLL_INTERVAL)
-
-    if not playing_confirmed:
-        print(f"[Streamer] WARNING: First clip play timeout for {director.slots[0]}, mediaState may not be PLAYING")
+    # Explicit RESTART is needed if OBS reports PLAYING for a stalled decoder.
+    visibility = [(source, True)]
+    if director.dual_buffer:
+        visibility.append((director.slots[1], False))
+    for name, visible in visibility:
+        receipt = director.set_slot_visible(name, visible)
+        if not receipt.accepted:
+            _RUNTIME.last_error = receipt.detail
+            return {"accepted": False, "error": receipt.detail}
+    receipt = director.client.call("TriggerMediaInputAction", {
+        "inputName": source, "mediaAction": MEDIA_RESTART,
+    })
+    if not receipt.accepted:
+        _RUNTIME.last_error = receipt.detail
+        return {"accepted": False, "error": receipt.detail}
+    director._set_volume_with_retry(source, 0.0, verify=True)
 
     director.active = 0
     director.loaded[0] = str(path)
@@ -524,6 +481,7 @@ def play(clip_id: str, bundles_dir: Path, active: dict | None,
             "mode": "dual_buffer" if director.dual_buffer else "single_buffer"}
 
 
+@_serialize_playout
 def stop() -> dict[str, Any]:
     """停止 OBS 推流；手动停止后守护进程不得自动重启。"""
     with _RUNTIME.lock:
@@ -535,7 +493,8 @@ def stop() -> dict[str, Any]:
                 _RUNTIME.last_error = receipt.detail
             elif not _wait_streaming(False):
                 _RUNTIME.last_error = "OBS did not leave streaming state after StopStream"
-        _RUNTIME.streaming = _obs_streaming()
+        streaming = _obs_streaming()
+        _RUNTIME.streaming = streaming is True
         _RUNTIME.current_clip = ""
         # 手动 stop 是终态：显式持久标志 + 清空重启源与预算。
         # 只清 last_clip_id 不够——后续事件驱动的 switch_clip() 会
@@ -543,7 +502,7 @@ def stop() -> dict[str, Any]:
         _RUNTIME.manual_stop = True
         _RUNTIME.last_clip_id = ""
         _RUNTIME.restart_count = 0
-        return {"stopped": stopped, "streaming": _RUNTIME.streaming}
+        return {"stopped": stopped, "streaming": streaming}
 
 
 def _next_clip_id(bundles_dir: Path, active: dict[str, Any] | None,
@@ -575,31 +534,43 @@ def watch_media(bundles_dir: Path, active: dict[str, Any] | None) -> None:
     """一次媒体结束检测：播完时切下一条，避免只播第一条且黑屏。
 
     双缓冲模式：检查激活槽位的媒体源状态；单缓冲：检查 MEDIA_SOURCE。
-    hide_when_finished=False 保证播完停在最后一帧，不会黑屏。
+    clear_on_media_end=False 保留旧媒体末帧，供 A/B 交接。
     关键：使用 uncached 查询，避免读到缓存状态导致漏检 ENDED。
     """
     with _RUNTIME.lock:
-        # 手动停止是终态；解码器冷却期内也不做任何检测，避免重复切换。
-        if _RUNTIME.manual_stop or wall_ms() < _RUNTIME.switching_until_ms:
+        if (_RUNTIME.manual_stop or wall_ms() < _RUNTIME.switching_until_ms
+                or not _RUNTIME.last_clip_id):
             return
         current = _RUNTIME.current_clip
-        armed = bool(_RUNTIME.last_clip_id)
-    if not armed:
-        return
-
-    # 确定当前激活的媒体源名称
-    director = _get_director()
-    media_source = director.slots[director.active] if director.dual_buffer else MEDIA_SOURCE
-
-    status = _READ.query_uncached("GetMediaInputStatus", {"inputName": media_source})
-    if status.get("mediaState") != MEDIA_ENDED:
-        return
-    next_id = _next_clip_id(Path(bundles_dir), active, current)
-    if not next_id or next_id == current:
-        return
-    result = switch_clip(next_id, Path(bundles_dir), active, f"auto-{wall_ms()}")
-    if not result.get("accepted"):
-        return
+        director = _get_director()
+        source = director.slots[director.active] if director.dual_buffer else MEDIA_SOURCE
+        status = _READ.query_uncached("GetMediaInputStatus", {"inputName": source})
+        state = status.get("mediaState")
+        if director.dual_buffer:
+            visible = director.ensure_on_air_visible()
+            if not visible.accepted:
+                _RUNTIME.last_error = visible.detail
+                return
+        cursor, duration = status.get("mediaCursor"), status.get("mediaDuration")
+        near_end = (
+            state == MEDIA_PLAYING and type(duration) is int and type(cursor) is int
+            and duration > 0 and 0 <= duration - cursor <= 1800
+        )
+        if state != MEDIA_ENDED and not (director.dual_buffer and near_end):
+            return
+        next_id = _next_clip_id(Path(bundles_dir), active, current)
+        if not next_id or next_id == current:
+            return
+        if state != MEDIA_ENDED:
+            path = _clip_path(Path(bundles_dir), active, next_id)
+            if path and director.loaded.get(director.standby()) != str(path):
+                receipt = director.prepare(str(path))
+                if not receipt.accepted:
+                    _RUNTIME.last_error = receipt.detail
+            return
+        result = switch_clip(next_id, Path(bundles_dir), active, f"auto-{wall_ms()}")
+        if not result.get("accepted"):
+            return
     hook = _CLIP_SWITCH_HOOK
     if hook is not None:
         try:
@@ -612,7 +583,7 @@ def watch_media(bundles_dir: Path, active: dict[str, Any] | None) -> None:
 def supervise(bundles_dir: Path, active_getter: Callable[[], dict | None]) -> None:
     """守护一次 tick：OBS 推流意外中断时有界重启。"""
     with _RUNTIME.lock:
-        if (_RUNTIME.manual_stop or mode() != LIVE or _obs_streaming()
+        if (_RUNTIME.manual_stop or mode() != LIVE or _obs_streaming() is not False
                 or not _RUNTIME.last_clip_id):
             return
         if _RUNTIME.restart_count >= MAX_RESTART:
@@ -633,10 +604,11 @@ def start_supervisor(bundles_dir: Path,
         _SUPERVISOR_STOP.clear()
 
         def _loop() -> None:
-            ticks = 0
-            while not _SUPERVISOR_STOP.wait(_TICK_MS / 1000.0):
-                ticks += 1
-                if ticks % _SUPERVISE_EVERY_TICKS == 0:
+            next_supervise = time.monotonic() + _STREAM_SUPERVISE_INTERVAL_S
+            while not _SUPERVISOR_STOP.wait(_MEDIA_WATCH_INTERVAL_S):
+                now = time.monotonic()
+                if now >= next_supervise:
+                    next_supervise = now + _STREAM_SUPERVISE_INTERVAL_S
                     try:
                         supervise(Path(bundles_dir), active_getter)
                     except Exception as exc:
@@ -666,18 +638,30 @@ def stop_supervisor() -> None:
 def snapshot() -> dict[str, Any]:
     with _RUNTIME.lock:
         configured = mode() == LIVE
-        # 读取 OBS 实际加载的媒体文件（只读探测，不阻塞）
-        obs_media_file = None
-        try:
-            from .obs_client import _READ
-            obs_media_file = _READ.get_current_media_file()
-        except (ObsUnavailable, OSError, RuntimeError, PermissionError):
-            obs_media_file = None
+        streaming = _obs_streaming()
+        media_file = None
+        media_cursor_ms = None
+        media_state = None
+        if streaming is True and _RUNTIME.current_clip:
+            # The inactive A/B slot may be prewarmed at 0 or have an old cursor.
+            director = _DIRECTOR
+            source = director.slots[director.active] if director and director.dual_buffer else MEDIA_SOURCE
+            try:
+                media_file = _READ.get_current_media_file(source)
+                status = _READ.query_uncached("GetMediaInputStatus", {"inputName": source})
+                cursor = status.get("mediaCursor")
+                if type(cursor) is int and cursor >= 0:
+                    media_cursor_ms = cursor
+                    media_state = status.get("mediaState")
+            except (ObsUnavailable, OSError, RuntimeError, PermissionError):
+                pass
         return {
             "mode": LIVE if configured else UNCONFIGURED,
-            "streaming": _obs_streaming(),
+            "streaming": streaming,
             "current_clip": _RUNTIME.current_clip,
-            "obs_media_file": obs_media_file,  # OBS 实际加载的文件路径
+            "obs_media_file": media_file,
+            "media_cursor_ms": media_cursor_ms,
+            "media_state": media_state,
             "rtmp_configured": configured,
             "rtmp_endpoint_redacted": _RUNTIME.rtmp_server_redacted or _redacted_service(),
             "started_at_ms": _RUNTIME.started_at_ms,
