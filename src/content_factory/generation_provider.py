@@ -23,12 +23,48 @@ V2 矩阵是确定性的（模板 x 槽位 x 变体）。本模块增加一条
 """
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import asdict, dataclass, field
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, AsyncGenerator, Protocol, TypedDict, runtime_checkable
+
+import httpx
 
 from shared_core.policy_config import get as policy_get
-from shared_core.provider_ports import Script
+from shared_core.provider_ports import ProviderUnavailable, Script
+
+
+# ===== SSE 进度事件类型（Python + TypeScript 共享）=====
+# 这些类型与 web/src/types.ts 中的 SSEEvent 类型保持一致
+
+class SSEProgressEvent(TypedDict):
+    type: "progress"
+    current: int
+    total: int
+    scene: str
+    stage: str
+    message: str | None
+
+
+class SSEScriptDoneEvent(TypedDict):
+    type: "script_done"
+    index: int
+    clip_id: str
+    scene: str
+
+
+class SSEDoneEvent(TypedDict):
+    type: "done"
+    batch_id: str
+    job_ids: list[str]
+
+
+class SSEErrorEvent(TypedDict):
+    type: "error"
+    message: str
+
+
+SSEEvent = SSEProgressEvent | SSEScriptDoneEvent | SSEDoneEvent | SSEErrorEvent
 
 
 class GenerationError(RuntimeError):
@@ -135,6 +171,10 @@ class GenerationProvider(Protocol):
 
     def generate(self, req: GenerationRequest, out_dir: str) -> list[Script]: ...
 
+    async def agenerate(
+        self, req: GenerationRequest, out_dir: str
+    ) -> AsyncGenerator[dict[str, Any], None]: ...
+
 
 def _asset_refs(req: GenerationRequest) -> dict[str, str]:
     refs: dict[str, str] = {}
@@ -167,6 +207,58 @@ def _make_script(req: GenerationRequest, idx: int, text: str, out_dir: str,
         "theme": req.theme, "prompt": req.prompt,
         "product_name": req.product_id,
     }
+
+
+def _make_script_from_info(req: GenerationRequest, info: dict[str, str], out_dir: str, idx: int = 0) -> Script:
+    """从 script_done/done 事件中的信息重建 Script 对象。
+
+    info 应包含: clip_id, text, scene
+    """
+    refs = _asset_refs(req)
+    scene = info.get("scene", "")
+    text = info.get("text", "")
+    clip_id = info.get("clip_id", f"gen-{idx:08d}")
+    topic = req.topic or req.theme
+    slot_values: dict[str, str] = {
+        "theme": req.theme, "prompt": req.prompt,
+        "product_name": req.product_id,
+    }
+    slot_values.update({f"scene_{k}": v for k, v in req.scene_params.items()})
+    if scene:
+        slot_values["scene"] = scene
+        slot_values["scene_label"] = SCENE_LABELS.get(scene, scene)
+        topic = f"{SCENE_LABELS.get(scene, scene)}·{topic}"
+        if req.idempotency_salt:
+            clip_id = f"gen-{req.idempotency_salt}-{scene}-{clip_id.split('-')[-1]}"
+        else:
+            clip_id = f"gen-{scene}-{clip_id.split('-')[-1]}"
+    elif req.idempotency_salt:
+        clip_id = f"gen-{req.idempotency_salt}-{clip_id.split('-')[-1]}"
+    return Script(
+        clip_id=clip_id,
+        text=text,
+        template_id="generation",
+        tone=req.tone,
+        expression="model",
+        intent=req.intent if req.intent in _VALID_INTENTS else "feature",
+        role=req.role if req.role in _VALID_ROLES else "core",
+        topic=topic,
+        product_id=_vetted_product_id(req.product_id),
+        product_numbers=(),
+        slot_values=slot_values,
+        variant_id="v_model",
+        ref_versions={"generation_provider": GEN_PROVIDER_VERSION},
+        out_dir=out_dir,
+        asset_refs=refs,
+        generation_mode="model_generation",
+        clip_category=req.clip_category,
+        action=req.action,
+        trigger_phrases=req.trigger_phrases,
+        has_variable_info=req.has_variable_info,
+        interruptible=req.interruptible,
+        in_pose=req.in_pose,
+        out_pose=req.out_pose,
+    )
     # 场景专属参数以 scene_ 前缀写入槽位，避免与保留键冲突。
     slot_values.update({f"scene_{k}": v for k, v in req.scene_params.items()})
     clip_id = f"gen-{idx:08d}"
@@ -319,6 +411,72 @@ class LocalGeneration:
                 global_idx += 1
         return scripts
 
+    async def agenerate(
+        self, req: GenerationRequest, out_dir: str
+    ) -> AsyncGenerator[dict[str, Any], list[Script]]:
+        """异步生成器：逐片段 yield 进度事件，最后 return 完整 scripts 列表。"""
+        scripts: list[Script] = []
+        scenes = _normalise_scenes(req.scenes)
+        count = max(1, min(req.count, 200))
+
+        if not scenes:
+            # 旧版单主题路径
+            total = count
+            for i in range(total):
+                yield {
+                    "type": "progress",
+                    "current": i + 1,
+                    "total": total,
+                    "scene": "",
+                    "stage": "generating",
+                    "message": f"正在生成第 {i + 1}/{total} 个片段",
+                }
+                parts = [f"今天给大家介绍{req.theme}"]
+                if req.prompt:
+                    parts.append(req.prompt.strip())
+                parts.append("喜欢的观众记得点赞关注")
+                text = "，".join(p for p in parts if p) + "。"
+                script = _make_script(req, i, text, out_dir)
+                scripts.append(script)
+                yield {
+                    "type": "script_done",
+                    "index": i,
+                    "clip_id": script.clip_id,
+                    "scene": "",
+                }
+        else:
+            # 六场景路径
+            jobs: list[tuple[str, int]] = []
+            for scene in scenes:
+                for i in range(count):
+                    jobs.append((scene, i))
+            total = len(jobs)
+            for idx, (scene, scene_idx) in enumerate(jobs):
+                yield {
+                    "type": "progress",
+                    "current": idx + 1,
+                    "total": total,
+                    "scene": scene,
+                    "stage": "generating",
+                    "message": f"正在生成第 {idx + 1}/{total} 个片段（{SCENE_LABELS.get(scene, scene)}）",
+                }
+                text = _local_scene_text(scene, req, scene_idx)
+                script = _make_script(req, idx, text, out_dir, scene)
+                scripts.append(script)
+                yield {
+                    "type": "script_done",
+                    "index": idx,
+                    "clip_id": script.clip_id,
+                    "scene": scene,
+                }
+
+        yield {
+            "type": "done",
+            "batch_id": f"gen-{len(scripts):08d}",
+            "job_ids": [s.clip_id for s in scripts],
+            "scripts": [{"clip_id": s.clip_id, "text": s.text, "scene": s.slot_values.get("scene", "")} for s in scripts],
+        }
+
 
 class OpenAIGeneration:
     """OpenAI 兼容的多模态文本生成（仅生成脚本）。
@@ -419,10 +577,429 @@ class OpenAIGeneration:
             scripts.append(_make_script(req, global_idx, text, out_dir, scene))
         return scripts
 
+    async def agenerate(
+        self, req: GenerationRequest, out_dir: str
+    ) -> AsyncGenerator[dict[str, Any], list[Script]]:
+        """异步生成器：逐片段 yield 进度事件，最后 return 完整 scripts 列表。"""
+        import httpx
+        url = f"{self.base_url}/chat/completions"
+        headers = {"Authorization": f"Bearer {self.api_key}",
+                   "Content-Type": "application/json"}
+        scripts: list[Script] = []
+        scenes = _normalise_scenes(req.scenes)
+        jobs: list[tuple[str, int]] = []
+        count = max(1, min(req.count, 200))
+        if scenes:
+            for scene in scenes:
+                for i in range(count):
+                    jobs.append((scene, i))
+        else:
+            jobs = [("", i) for i in range(count)]
+        total = len(jobs)
+        for idx, (scene, _scene_idx) in enumerate(jobs):
+            yield {
+                "type": "progress",
+                "current": idx + 1,
+                "total": total,
+                "scene": scene,
+                "stage": "generating",
+                "message": f"正在生成第 {idx + 1}/{total} 个片段"
+                + (f"（{SCENE_LABELS.get(scene, scene)}）" if scene else ""),
+            }
+            body = {
+                "model": self.model,
+                "messages": [
+                    {"role": "user", "content": self._build_content(req, scene)},
+                ],
+                "temperature": 0.7,
+            }
+            try:
+                async with httpx.AsyncClient(timeout=self.timeout_s) as client:
+                    resp = await client.post(url, headers=headers, json=body)
+                    resp.raise_for_status()
+                    data = resp.json()
+                    text = data["choices"][0]["message"]["content"].strip()
+            except Exception as exc:
+                raise GenerationError(f"model call failed: {type(exc).__name__}: {exc}") from exc
+            if not text:
+                raise GenerationError("model returned empty script")
+            script = _make_script(req, idx, text, out_dir, scene)
+            scripts.append(script)
+            yield {
+                "type": "script_done",
+                "index": idx,
+                "clip_id": script.clip_id,
+                "scene": scene,
+            }
+
+        yield {
+            "type": "done",
+            "batch_id": f"gen-{len(scripts):08d}",
+            "job_ids": [s.clip_id for s in scripts],
+            "scripts": [{"clip_id": s.clip_id, "text": s.text, "scene": s.slot_values.get("scene", "")} for s in scripts],
+        }
+
+
+class DanceGenerationProvider:
+    """Taomi 编舞 HTTP API 生成器（舞蹈导演模式）。
+
+    调用 Taomi 服务的 ``/choreograph`` 端点，根据音乐与人物图片
+    生成编舞数据与视频提示词，随后为每个 video_prompt 产出
+    一个 Script 对象，供现有八阶段流水线消费。
+
+    设计规则：
+      - 仅在显式配置 ``taomi_endpoint`` 与 ``api_key`` 时启用。
+      - 必填参数：``scene_params["music"]``（音乐 URL）与 ``person_image``（人物图片）。
+      - 响应结构：``{choreography: [...], video_prompts: [...], metadata: {...}}``。
+      - 每个 ``video_prompt`` 生成一个 Script，``slot_values`` 写入
+        ``dance_choreography`` 与 ``dance_metadata``（JSON 字符串）。
+      - 复用 ``_make_script``，场景固定为 ``"talent"``。
+      - 网络/超时/非 200/响应格式错误统一抛出 ``GenerationError``。
+    """
+    mode = "dance_director"
+
+    def __init__(
+        self,
+        taomi_endpoint: str,
+        api_key: str,
+        timeout_s: float = 120.0,
+    ) -> None:
+        if not taomi_endpoint or not api_key:
+            raise GenerationError(
+                "DanceGenerationProvider needs taomi_endpoint and api_key"
+            )
+        self.taomi_endpoint = taomi_endpoint.rstrip("/")
+        self.api_key = api_key
+        self.timeout_s = timeout_s
+
+    def _validate_request(self, req: GenerationRequest) -> None:
+        """校验舞蹈生成必填参数。"""
+        music = req.scene_params.get("music", "").strip()
+        if not music:
+            raise GenerationError(
+                "Dance generation requires scene_params['music'] (music URL)"
+            )
+        if not req.person_image:
+            raise GenerationError(
+                "Dance generation requires person_image (character image URL or path)"
+            )
+
+    def _call_taomi_choreograph(
+        self,
+        music_url: str,
+        character_image: str,
+        background_image: str,
+        style: str,
+        duration_s: int,
+    ) -> dict[str, Any]:
+        """调用 Taomi /choreograph API 并返回解析后的 JSON。"""
+        url = f"{self.taomi_endpoint}/choreograph"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "music_url": music_url,
+            "character_image": character_image,
+            "background_image": background_image,
+            "style": style,
+            "duration_s": duration_s,
+        }
+        try:
+            resp = httpx.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=self.timeout_s,
+            )
+            resp.raise_for_status()
+        except httpx.TimeoutException as exc:
+            raise GenerationError(f"Taomi API timeout: {exc}") from exc
+        except httpx.HTTPStatusError as exc:
+            raise GenerationError(
+                f"Taomi API HTTP error {exc.response.status_code}: {exc.response.text}"
+            ) from exc
+        except httpx.RequestError as exc:
+            raise GenerationError(f"Taomi API network error: {type(exc).__name__}: {exc}") from exc
+
+        try:
+            data = resp.json()
+        except json.JSONDecodeError as exc:
+            raise GenerationError(f"Taomi API returned invalid JSON: {exc}") from exc
+
+        # 校验响应结构
+        required_keys = {"choreography", "video_prompts", "metadata"}
+        if not isinstance(data, dict):
+            raise GenerationError("Taomi API response is not a JSON object")
+        missing = required_keys - set(data.keys())
+        if missing:
+            raise GenerationError(
+                f"Taomi API response missing required keys: {sorted(missing)}"
+            )
+        if not isinstance(data.get("video_prompts"), list):
+            raise GenerationError("Taomi API 'video_prompts' must be a list")
+        if not isinstance(data.get("choreography"), list):
+            raise GenerationError("Taomi API 'choreography' must be a list")
+        if not isinstance(data.get("metadata"), dict):
+            raise GenerationError("Taomi API 'metadata' must be an object")
+
+        return data
+
+    def generate(self, req: GenerationRequest, out_dir: str) -> list[Script]:
+        """生成舞蹈脚本片段。"""
+        self._validate_request(req)
+
+        music_url = req.scene_params["music"].strip()
+        character_image = req.person_image
+        background_image = req.background_image or ""
+        style = req.scene_params.get("style", "").strip()
+        duration_s = req.clip_duration_s
+
+        taomi_resp = self._call_taomi_choreograph(
+            music_url=music_url,
+            character_image=character_image,
+            background_image=background_image,
+            style=style,
+            duration_s=duration_s,
+        )
+
+        video_prompts: list[str] = taomi_resp["video_prompts"]
+        choreography = taomi_resp["choreography"]
+        metadata = taomi_resp["metadata"]
+
+        if not video_prompts:
+            raise GenerationError("Taomi API returned empty video_prompts list")
+
+        # 将编舞与元数据序列化为 JSON 字符串，写入 slot_values
+        choreography_json = json.dumps(choreography, ensure_ascii=False)
+        metadata_json = json.dumps(metadata, ensure_ascii=False)
+
+        scripts: list[Script] = []
+        for idx, video_prompt in enumerate(video_prompts):
+            # 构造脚本文本：以 video_prompt 为主，附带主题与提示词
+            text_parts = [video_prompt]
+            if req.theme:
+                text_parts.insert(0, f"主题：{req.theme}")
+            if req.prompt:
+                text_parts.append(req.prompt.strip())
+            text = "，".join(p for p in text_parts if p) + "。"
+
+            # 复用 _make_script，场景固定为 talent
+            script = _make_script(req, idx, text, out_dir, scene="talent")
+
+            # 向 slot_values 追加舞蹈专属字段
+            # 由于 Script 是 frozen dataclass，需重新构造
+            updated_slot_values = dict(script.slot_values)
+            updated_slot_values["dance_choreography"] = choreography_json
+            updated_slot_values["dance_metadata"] = metadata_json
+            updated_slot_values["dance_style"] = style or "default"
+            updated_slot_values["dance_music_url"] = music_url
+
+            script = Script(
+                clip_id=script.clip_id,
+                text=script.text,
+                template_id=script.template_id,
+                tone=script.tone,
+                expression=script.expression,
+                intent=script.intent,
+                role=script.role,
+                topic=script.topic,
+                product_id=script.product_id,
+                product_numbers=script.product_numbers,
+                slot_values=updated_slot_values,
+                variant_id=script.variant_id,
+                ref_versions=script.ref_versions,
+                out_dir=script.out_dir,
+                asset_refs=script.asset_refs,
+                generation_mode=script.generation_mode,
+                clip_category=script.clip_category,
+                action=script.action,
+                trigger_phrases=script.trigger_phrases,
+                has_variable_info=script.has_variable_info,
+                interruptible=script.interruptible,
+                in_pose=script.in_pose,
+                out_pose=script.out_pose,
+            )
+            scripts.append(script)
+
+        return scripts
+
+    async def agenerate(
+        self, req: GenerationRequest, out_dir: str
+    ) -> AsyncGenerator[dict[str, Any], list[Script]]:
+        """异步生成器：先调用 Taomi API，然后逐 video_prompt yield 进度事件。"""
+        self._validate_request(req)
+
+        music_url = req.scene_params["music"].strip()
+        character_image = req.person_image
+        background_image = req.background_image or ""
+        style = req.scene_params.get("style", "").strip()
+        duration_s = req.clip_duration_s
+
+        yield {
+            "type": "progress",
+            "current": 0,
+            "total": 1,
+            "scene": "talent",
+            "stage": "calling_taomi",
+            "message": "正在调用 Taomi 编舞 API...",
+        }
+
+        taomi_resp = await self._call_taomi_choreograph_async(
+            music_url=music_url,
+            character_image=character_image,
+            background_image=background_image,
+            style=style,
+            duration_s=duration_s,
+        )
+
+        video_prompts: list[str] = taomi_resp["video_prompts"]
+        choreography = taomi_resp["choreography"]
+        metadata = taomi_resp["metadata"]
+
+        if not video_prompts:
+            raise GenerationError("Taomi API returned empty video_prompts list")
+
+        choreography_json = json.dumps(choreography, ensure_ascii=False)
+        metadata_json = json.dumps(metadata, ensure_ascii=False)
+
+        scripts: list[Script] = []
+        total = len(video_prompts)
+        for idx, video_prompt in enumerate(video_prompts):
+            yield {
+                "type": "progress",
+                "current": idx + 1,
+                "total": total,
+                "scene": "talent",
+                "stage": "generating",
+                "message": f"正在生成第 {idx + 1}/{total} 个舞蹈片段",
+            }
+            text_parts = [video_prompt]
+            if req.theme:
+                text_parts.insert(0, f"主题：{req.theme}")
+            if req.prompt:
+                text_parts.append(req.prompt.strip())
+            text = "，".join(p for p in text_parts if p) + "。"
+
+            script = _make_script(req, idx, text, out_dir, scene="talent")
+
+            updated_slot_values = dict(script.slot_values)
+            updated_slot_values["dance_choreography"] = choreography_json
+            updated_slot_values["dance_metadata"] = metadata_json
+            updated_slot_values["dance_style"] = style or "default"
+            updated_slot_values["dance_music_url"] = music_url
+
+            script = Script(
+                clip_id=script.clip_id,
+                text=script.text,
+                template_id=script.template_id,
+                tone=script.tone,
+                expression=script.expression,
+                intent=script.intent,
+                role=script.role,
+                topic=script.topic,
+                product_id=script.product_id,
+                product_numbers=script.product_numbers,
+                slot_values=updated_slot_values,
+                variant_id=script.variant_id,
+                ref_versions=script.ref_versions,
+                out_dir=script.out_dir,
+                asset_refs=script.asset_refs,
+                generation_mode=script.generation_mode,
+                clip_category=script.clip_category,
+                action=script.action,
+                trigger_phrases=script.trigger_phrases,
+                has_variable_info=script.has_variable_info,
+                interruptible=script.interruptible,
+                in_pose=script.in_pose,
+                out_pose=script.out_pose,
+            )
+            scripts.append(script)
+            yield {
+                "type": "script_done",
+                "index": idx,
+                "clip_id": script.clip_id,
+                "scene": "talent",
+            }
+
+        yield {
+            "type": "done",
+            "batch_id": f"gen-{len(scripts):08d}",
+            "job_ids": [s.clip_id for s in scripts],
+            "scripts": [{"clip_id": s.clip_id, "text": s.text, "scene": s.slot_values.get("scene", "")} for s in scripts],
+        }
+
+    async def _call_taomi_choreograph_async(
+        self,
+        music_url: str,
+        character_image: str,
+        background_image: str,
+        style: str,
+        duration_s: int,
+    ) -> dict[str, Any]:
+        """异步调用 Taomi /choreograph API 并返回解析后的 JSON。"""
+        import httpx
+        url = f"{self.taomi_endpoint}/choreograph"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "music_url": music_url,
+            "character_image": character_image,
+            "background_image": background_image,
+            "style": style,
+            "duration_s": duration_s,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout_s) as client:
+                resp = await client.post(url, headers=headers, json=payload)
+                resp.raise_for_status()
+        except httpx.TimeoutException as exc:
+            raise GenerationError(f"Taomi API timeout: {exc}") from exc
+        except httpx.HTTPStatusError as exc:
+            raise GenerationError(
+                f"Taomi API HTTP error {exc.response.status_code}: {exc.response.text}"
+            ) from exc
+        except httpx.RequestError as exc:
+            raise GenerationError(f"Taomi API network error: {type(exc).__name__}: {exc}") from exc
+
+        try:
+            data = resp.json()
+        except json.JSONDecodeError as exc:
+            raise GenerationError(f"Taomi API returned invalid JSON: {exc}") from exc
+
+        required_keys = {"choreography", "video_prompts", "metadata"}
+        if not isinstance(data, dict):
+            raise GenerationError("Taomi API response is not a JSON object")
+        missing = required_keys - set(data.keys())
+        if missing:
+            raise GenerationError(
+                f"Taomi API response missing required keys: {sorted(missing)}"
+            )
+        if not isinstance(data.get("video_prompts"), list):
+            raise GenerationError("Taomi API 'video_prompts' must be a list")
+        if not isinstance(data.get("choreography"), list):
+            raise GenerationError("Taomi API 'choreography' must be a list")
+        if not isinstance(data.get("metadata"), dict):
+            raise GenerationError("Taomi API 'metadata' must be an object")
+
+        return data
+
 
 def bind_generation(policy: dict | None = None) -> GenerationProvider:
-    """启动时选择。仅在显式配置时使用真实模型。"""
+    """启动时选择。仅在显式配置时使用真实模型。
+
+    优先级：dance (taomi) > openai_compatible > local
+    """
     gen = dict(policy_get("generation", {}, policy) or {})
+    # Dance provider 配置
+    taomi_endpoint = os.environ.get("TAOMI_ENDPOINT") or gen.get("taomi_endpoint", "")
+    taomi_api_key = os.environ.get("TAOMI_API_KEY") or gen.get("taomi_api_key", "")
+    if taomi_endpoint and taomi_api_key:
+        return DanceGenerationProvider(str(taomi_endpoint), str(taomi_api_key))
+
+    # OpenAI compatible 配置
     base_url = os.environ.get("GENERATION_BASE_URL") or gen.get("base_url", "")
     api_key = os.environ.get("GENERATION_API_KEY") or gen.get("api_key", "")
     model = os.environ.get("GENERATION_MODEL") or gen.get("model", "gpt-4o-mini")

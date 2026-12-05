@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict
 import infra.db as db
 from infra.monitor import probe
 from infra.timebase import wall_ms
-from shared_core.dispatch_index import IndexError_
+from shared_core.dispatch_index import IndexError_, build_five_indexes
 from shared_core.policy_config import assert_client_safe, server_snapshot
 from shared_core.policy_config import get as policy_get
 from shared_core.ref_data_registry import load_registry
@@ -50,6 +50,12 @@ from .state import BState, build_default_state
 ROLE = Literal["operator", "gate"]
 SOURCE = Literal["console", "http", "gate", "watchdog",
                  "output_guard", "sensitive_topic"]
+
+
+def _event_value(evt: Any, name: str) -> Any:
+    if isinstance(evt, dict):
+        return evt.get(name)
+    return getattr(evt, name, None)
 
 
 def _apply_rank(state: Any, conn: sqlite3.Connection, evt: Any,
@@ -186,6 +192,67 @@ class StreamPlayRequest(BaseModel):
 class SceneSwitchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     scene: str
+    # 可选：显式指定场景内的 bundle_group（对应 bundle_version）
+    # 不指定时：首次进入场景用第一个可用 bundle；再次切换同场景保持当前 bundle
+    bundle_group: str | None = None
+    bundle_version: str | None = None
+
+
+class MaterialMetadata(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    clipCategory: str | None = None
+    action: str | None = None
+    triggerPhrases: list[str] | str | None = None
+    hasVariableInfo: bool | None = None
+    interruptible: bool | None = None
+    inPose: str | None = None
+    outPose: str | None = None
+    danceStyle: str | None = None
+
+
+class MaterialItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    fileName: str
+    fileType: str
+    fileSize: int
+    fileData: str  # base64 encoded
+    metadata: MaterialMetadata
+    bundleGroup: str | None = None  # 才艺场景的 bundle 分组 ID
+
+
+class MaterialImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scene: str
+    materials: list[MaterialItem]
+    requestId: str
+
+
+class MaterialImportError(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    fileName: str
+    error: str
+
+
+class MaterialImportClip(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    clipId: str
+    clipCategory: str | None = None
+    action: str | None = None
+    fileName: str
+
+
+class MaterialImportBundle(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    bundleVersion: str
+    clips: list[MaterialImportClip]
+
+
+class MaterialImportResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    accepted: bool
+    importedBundleCount: int
+    bundles: list[MaterialImportBundle] | None = None
+    errors: list[MaterialImportError] | None = None
 
 
 def _resolve_identity(
@@ -306,18 +373,120 @@ def _clips_from_indexes(indexes: dict) -> list[dict]:
     return list(rows.values())
 
 
-def _scene_result(scene: scene_registry.SceneConfig) -> dict[str, object]:
+def _scene_result(scene: scene_registry.SceneConfig, bundle_versions: list[str] | None = None) -> dict[str, object]:
+    # 优先使用传入的 bundle_versions（来自 FS 扫描），回退到场景配置的 versions
+    versions = bundle_versions if bundle_versions is not None else list(scene.bundle_versions)
+    primary_version = versions[0] if versions else scene.primary_bundle_version
     return {
         "scene": scene.key,
         "label": scene.label,
-        "bundle_version": scene.bundle_version,
+        # 兼容旧契约：主 bundle 版本
+        "bundle_version": primary_version,
+        "primary_bundle_version": primary_version,
+        "bundle_versions": versions,
+        "bundle_groups": [g.as_dict() for g in scene.bundle_groups],
         "configured": scene.configured,
         "events": [preset.as_dict() for preset in scene.presets],
     }
 
 
-def _scene_pointer_matches(s: BState, scene: scene_registry.SceneConfig) -> bool:
-    return (s.active or {}).get("bundle_version") == scene.bundle_version
+def _available_scene_versions(bundles_dir: Path, versions: list[str]) -> tuple[list[str], list[str]]:
+    """把场景声明的 bundle 版本分成「磁盘上可读」与「缺失」两段。
+
+    场景 -> bundle 的映射以 config/scenes.json 的 bundle_group 为准；
+    目录扫描不参与判定，否则磁盘上任何同前缀的旧 bundle 都会被卷进来。
+    """
+    root = Path(bundles_dir)
+    available: list[str] = []
+    missing: list[str] = []
+    for version in versions:
+        manifest = root / version / "manifest.json"
+        if manifest.is_file():
+            available.append(version)
+        else:
+            missing.append(version)
+    return available, missing
+
+
+def _ensure_semantic(clip: dict) -> dict:
+    """为缺少 semantic 的旧 clip 补出索引所需的最小语义结构。"""
+    semantic = clip.get("semantic")
+    if isinstance(semantic, dict) and semantic.get("intent"):
+        return clip
+    clip_category = str(clip.get("clip_category") or "opening")
+    action = str(clip.get("action") or "")
+    trigger_phrases = clip.get("trigger_phrases") or []
+    if not isinstance(trigger_phrases, list):
+        trigger_phrases = []
+    clip["semantic"] = {
+        "clip_id": str(clip.get("clip_id") or ""),
+        "intent": action or clip_category,
+        "role": "single",
+        "topic": clip_category,
+        "kind": "speech",
+        "clip_category": clip_category,
+        "trigger_phrases": trigger_phrases,
+        "product_id": clip.get("product_id"),
+        "transcript": "",
+        "in_seam": 0.4,
+        "out_seam": 0.4,
+    }
+    return clip
+
+
+def _build_bundle_indexes(bundles_dir: Path, versions: list[str],
+                          taxonomy: dict | None) -> dict[str, dict]:
+    """为场景的每个 bundle_version 单独构建五索引。
+
+    返回 {bundle_version: indexes} 字典，不再合并跨 bundle 的 clips。
+    这样调度时可先选 bundle_group，再在该 bundle 内选 clip。
+    """
+    result: dict[str, dict] = {}
+    root = Path(bundles_dir)
+    for version in versions:
+        manifest_path = root / version / "manifest.json"
+        if not manifest_path.exists():
+            continue
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            clips = []
+            for clip in manifest.get("clips", []):
+                if isinstance(clip, dict):
+                    clip = _ensure_semantic(dict(clip))
+                    clip["_source_bundle_version"] = version
+                    clips.append(clip)
+            if not clips:
+                continue
+            merged_manifest = {
+                "schema_version": "2.0.0",
+                "bundle_version": version,
+                "clip_count": len(clips),
+                "clips": clips,
+            }
+            result[version] = build_five_indexes(merged_manifest, taxonomy)
+        except (OSError, ValueError, IndexError_):
+            continue
+    return result
+
+
+def _load_clips_with_source(bundles_dir: Path, versions: list[str]) -> list[dict]:
+    """加载指定版本列表的 clips，并为每个 clip 标记 _source_bundle_version"""
+    clips: list[dict] = []
+    root = Path(bundles_dir)
+    for version in versions:
+        manifest_path = root / version / "manifest.json"
+        if not manifest_path.exists():
+            continue
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for clip in manifest.get("clips", []):
+                if isinstance(clip, dict):
+                    clip = _ensure_semantic(dict(clip))
+                    clip["_source_bundle_version"] = version
+                    clips.append(clip)
+        except (OSError, ValueError):
+            continue
+    return clips
 
 
 def _cooldown_map(conn: Any, room_id: str) -> dict[str, int]:
@@ -397,6 +566,18 @@ def create_app(state: BState | None = None) -> FastAPI:
         active_version = (state.active or {}).get("bundle_version")
         matched = catalog.find_by_bundle(str(active_version) if active_version else None)
         state.scene = matched.key if matched else catalog.default_scene
+
+        # 启动时若有 active bundle 且场景已配置，预加载该场景的 bundle_indexes
+        if active_version and matched and matched.configured:
+            available, _ = _available_scene_versions(state.bundles_dir, list(matched.bundle_versions))
+            if available:
+                taxonomy = _taxonomy(state)
+                state.bundle_indexes = _build_bundle_indexes(state.bundles_dir, available, taxonomy)
+                state.current_bundle_version = active_version if active_version in available else available[0]
+                # 兼容旧代码：同时加载当前 bundle 的 indexes 到 state.indexes
+                if state.current_bundle_version in state.bundle_indexes:
+                    state.indexes = state.bundle_indexes[state.current_bundle_version]
+
         hub = WsHub()
         hub.bind_loop()
         app.state.ws_hub = hub
@@ -585,6 +766,19 @@ def create_app(state: BState | None = None) -> FastAPI:
                     s.bundles_dir / str(s.active["bundle_version"]), _taxonomy(s))
             except (OSError, ValueError, IndexError_):
                 pass
+        # 同时确保 bundle_indexes 已加载（首次进入场景时）
+        if not s.bundle_indexes and s.scene:
+            catalog: scene_registry.SceneCatalog = request.app.state.scene_catalog
+            scene_config = catalog.get(s.scene)
+            if scene_config.configured:
+                available, _ = _available_scene_versions(s.bundles_dir, list(scene_config.bundle_versions))
+                if available:
+                    taxonomy = _taxonomy(s)
+                    s.bundle_indexes = _build_bundle_indexes(s.bundles_dir, available, taxonomy)
+                    if not s.current_bundle_version:
+                        s.current_bundle_version = available[0]
+                    if s.current_bundle_version in s.bundle_indexes:
+                        s.indexes = s.bundle_indexes[s.current_bundle_version]
 
         def _overlay_product(product_id: str | None) -> dict:
             if not product_id or s.gate.state == SAFE:
@@ -683,9 +877,53 @@ def create_app(state: BState | None = None) -> FastAPI:
                             "clips": [], "played": 0,
                             "realism": {"reason": realism_decision.reason}}
 
+            # 1) 先为该事件选择 bundle_group（bundle_version）
+            # 策略：优先保持当前 bundle；若当前 bundle 无匹配 clip，则按 intent 查找有匹配的 bundle
+            bundle_indexes = s.bundle_indexes or {}
+            if not bundle_indexes:
+                # 兼容旧数据：回退到 merged indexes
+                bundle_indexes = {"merged": s.indexes} if s.indexes else {}
+
+            current_version = s.current_bundle_version
+            intent = _event_value(evt, "intent")
+            product_id = str(_event_value(evt, "product_id") or "").strip()
+
+            # 找到有匹配 clip 的 bundle（按 intent 和 product_id）
+            def bundle_has_match(version: str, idx: dict) -> bool:
+                by_intent = idx.get("by_intent") or {}
+                if intent and intent in by_intent:
+                    clips = by_intent[intent]
+                    if product_id:
+                        by_product = idx.get("by_product") or {}
+                        scope = {str(c) for c in by_product.get(product_id, [])}
+                        scope.update(str(c) for c in by_product.get("__common__", []))
+                        clips = [c for c in clips if c in scope]
+                    if clips:
+                        return True
+                return False
+
+            # 选择 bundle：优先当前，其次第一个有 intent 匹配的。
+            # 都没有 intent 匹配时仍回落到当前 bundle（没有则取第一个），
+            # 否则会选到空索引，事件永远 unmatched。
+            selected_version = current_version
+            if selected_version not in bundle_indexes:
+                selected_version = next(iter(bundle_indexes), None)
+            if not bundle_has_match(selected_version, bundle_indexes.get(selected_version, {})):
+                for v, idx in bundle_indexes.items():
+                    if bundle_has_match(v, idx):
+                        selected_version = v
+                        break
+
+            # 更新当前 bundle_version
+            if selected_version != current_version:
+                s.current_bundle_version = selected_version
+
+            # 2) 用选中的 bundle 的索引进行选片
+            selected_indexes = bundle_indexes.get(selected_version, {})
+
             try:
                 picks, unmatched_reason = selector.pick_composed_with_reason(
-                    evt, s.indexes, cooldown, recent)
+                    evt, selected_indexes, cooldown, recent)
             except IndexError_ as exc:
                 # 整包拒绝必须留 audit：否则前端 dyhub 事件永远停在待调度。
                 _record_rejected(evt, str(exc))
@@ -722,7 +960,7 @@ def create_app(state: BState | None = None) -> FastAPI:
             played = 0
             for cid in picks[:play_max]:    # 受 switch() 中的切换预算约束
                 try:
-                    prepared = scheduler.prepare(cid, s.indexes)
+                    prepared = scheduler.prepare(cid, selected_indexes)
                     receipt = scheduler.switch(prepared, "composed")
                     if not receipt.accepted:
                         # 切换预算拒绝时既不发 play 帧也不排队：必须留审计，
@@ -934,6 +1172,263 @@ def create_app(state: BState | None = None) -> FastAPI:
         catalog: scene_registry.SceneCatalog = request.app.state.scene_catalog
         return envelope_ok(catalog.as_dict(st(request).scene), tid)
 
+    # ---- 素材导入：获取场景配置 / 导入素材 -------
+    @app.get("/api/material/scenes")
+    def get_material_scenes(request: Request) -> Any:
+        tid = uuid.uuid4().hex
+        # 复用现有的场景注册表，转换为素材导入需要的格式
+        catalog: scene_registry.SceneCatalog = request.app.state.scene_catalog
+
+        # 场景文件类型映射（复用前端 materialImportConfig.ts 的逻辑）
+        _VIDEO_ACCEPT = "video/mp4,video/webm,video/quicktime"
+        _IMAGE_ACCEPT = "image/jpeg,image/png,image/webp"
+        SCENE_FILE_TYPES: dict[str, list[dict]] = {
+            "ecommerce": [
+                {"type": "video", "label": "视频文件", "accept": _VIDEO_ACCEPT, "max_count": 20},
+                {"type": "image", "label": "商品图片", "accept": _IMAGE_ACCEPT, "max_count": 30},
+            ],
+            "talent": [
+                {"type": "video", "label": "视频文件", "accept": _VIDEO_ACCEPT, "max_count": 20},
+                {"type": "audio", "label": "音乐/伴奏",
+                 "accept": "audio/mpeg,audio/mp3,audio/wav,audio/ogg,audio/aac", "max_count": 20},
+            ],
+            "chitchat": [
+                {"type": "video", "label": "视频文件", "accept": _VIDEO_ACCEPT, "max_count": 20},
+            ],
+            "knowledge": [
+                {"type": "video", "label": "视频文件", "accept": _VIDEO_ACCEPT, "max_count": 20},
+                {"type": "document", "label": "讲义/课件",
+                 "accept": "application/pdf,.ppt,.pptx,.doc,.docx", "max_count": 10},
+            ],
+            "local": [
+                {"type": "video", "label": "视频文件", "accept": _VIDEO_ACCEPT, "max_count": 20},
+                {"type": "image", "label": "门店/环境图", "accept": _IMAGE_ACCEPT, "max_count": 20},
+            ],
+            "matrix": [
+                {"type": "video", "label": "视频文件", "accept": _VIDEO_ACCEPT, "max_count": 50},
+            ],
+        }
+
+        # 场景分类映射（复用 ConsoleA 的 SCENE_STRATEGY）
+        SCENE_CATEGORIES: dict[str, list[str]] = {
+            "ecommerce": ["opening", "introduction", "demonstration", "qa",
+                          "interaction", "transition", "marketing", "rhythm", "fallback"],
+            "talent": ["opening", "demonstration", "interaction", "transition", "rhythm", "fallback"],
+            "chitchat": ["opening", "interaction", "qa", "rhythm", "fallback"],
+            "knowledge": ["opening", "introduction", "demonstration", "qa", "transition"],
+            "local": ["opening", "introduction", "demonstration", "qa", "marketing"],
+            "matrix": ["opening", "interaction", "rhythm", "fallback"],
+        }
+
+        # 分类标签
+        CATEGORY_LABELS: dict[str, str] = {
+            "opening": "开场",
+            "introduction": "讲解/商品讲解",
+            "demonstration": "展示/商品展示",
+            "qa": "问答/互动问答",
+            "interaction": "互动/自然动作",
+            "transition": "转场/过渡转场",
+            "marketing": "营销/商品营销",
+            "rhythm": "节奏/节奏控制",
+            "fallback": "备用/异常备用",
+        }
+
+        # 策略动作 placeholder
+        ACTION_PLACEHOLDERS: dict[str, str] = {
+            "ecommerce": "例如 show_back / qa_size / idle",
+            "talent": "例如 sing / dance / costume_change / encore",
+            "chitchat": "例如 greet / comfort / follow_up",
+            "knowledge": "例如 explain / example / summarize",
+            "local": "例如 show_store / show_package / route",
+            "matrix": "例如 identity / ice_break / loop",
+        }
+
+        # 触发关键词 placeholder
+        TRIGGER_PLACEHOLDERS: dict[str, str] = {
+            "ecommerce": "背后再看一下呗\n显瘦吗\n可以转身看看后面吗",
+            "talent": "点一首歌\n跳段舞\n换装\n再来一段",
+            "chitchat": "陪我聊聊\n今天有点累\n讲个故事",
+            "knowledge": "怎么入门\n举个例子\n再讲一遍",
+            "local": "地址在哪\n有什么套餐\n怎么走",
+            "matrix": "你是谁\n今天聊什么\n打个招呼",
+        }
+
+        scenes = []
+        for scene in catalog.scenes:
+            file_types = SCENE_FILE_TYPES.get(scene.key, [
+                {"type": "video", "label": "视频文件", "accept": _VIDEO_ACCEPT, "max_count": 20}])
+            categories = SCENE_CATEGORIES.get(scene.key, ["opening", "fallback"])
+
+            # 构建元数据字段
+            category_options = [{"value": k, "label": CATEGORY_LABELS.get(k, k)} for k in categories]
+            metadata_fields = [
+                {"key": "clipCategory", "label": "切片环节", "type": "select",
+                 "required": True, "options": category_options, "placeholder": "请选择切片环节"},
+                {"key": "action", "label": "策略动作", "type": "text", "required": True,
+                 "placeholder": ACTION_PLACEHOLDERS.get(scene.key, "例如 action")},
+                {"key": "triggerPhrases", "label": "触发关键词", "type": "textarea",
+                 "required": True,
+                 "placeholder": TRIGGER_PLACEHOLDERS.get(scene.key, "换行或逗号分隔，最多 50 条"),
+                 "hint": "换行或逗号分隔，最多 50 条；前端会自动去重去空"},
+            ]
+
+            # 才艺、电商显示衔接姿势
+            if scene.key in ("talent", "ecommerce"):
+                metadata_fields.extend([
+                    {"key": "inPose", "label": "入姿势", "type": "text", "required": False,
+                     "placeholder": "例如：站立、坐姿、走入画面"},
+                    {"key": "outPose", "label": "出姿势", "type": "text", "required": False,
+                     "placeholder": "例如：鞠躬、转身离场、淡出"},
+                ])
+
+            # 电商特有：商品 SKU 关联
+            if scene.key == "ecommerce":
+                metadata_fields.append({
+                    "key": "productId",
+                    "label": "关联商品 SKU",
+                    "type": "select",
+                    "required": False,
+                    "options": [],
+                    "placeholder": "请选择商品（可选）",
+                    "hint": "留空则为通用切片，不绑定特定商品",
+                })
+
+            # 知识讲解特有：讲解深度
+            if scene.key == "knowledge":
+                metadata_fields.append({
+                    "key": "depth",
+                    "label": "讲解深度",
+                    "type": "select",
+                    "required": False,
+                    "options": [
+                        {"value": "beginner", "label": "入门"},
+                        {"value": "intermediate", "label": "进阶"},
+                        {"value": "advanced", "label": "高阶"},
+                    ],
+                    "placeholder": "请选择讲解深度",
+                })
+
+            # 本地生活特有：门店/套餐
+            if scene.key == "local":
+                metadata_fields.extend([
+                    {"key": "storeName", "label": "门店名称", "type": "text",
+                     "required": False, "placeholder": "例如：王记烤鸭"},
+                    {"key": "package", "label": "团购套餐", "type": "text",
+                     "required": False, "placeholder": "例如：双人套餐 99 元"},
+                ])
+
+            # 电商、本地生活显示「含可变信息」
+            if scene.key in ("ecommerce", "local"):
+                metadata_fields.append({
+                    "key": "hasVariableInfo",
+                    "label": "含可变信息（价格/库存/优惠/倒计时）",
+                    "type": "checkbox",
+                    "required": False,
+                    "hint": "勾选后该切片会被合规门禁拦截，请改用商品数据图层动态注入",
+                })
+
+            # 除知识、矩阵号外显示「允许打断」
+            if scene.key not in ("knowledge", "matrix"):
+                metadata_fields.append({
+                    "key": "interruptible",
+                    "label": "允许高优先级弹幕打断",
+                    "type": "checkbox",
+                    "required": False,
+                    "hint": "开启后，高优先级事件（如大额礼物）可打断当前切片播放",
+                })
+
+            # 才艺特有：舞蹈风格
+            if scene.key == "talent":
+                metadata_fields.append({
+                    "key": "danceStyle",
+                    "label": "舞蹈风格",
+                    "type": "select",
+                    "required": False,
+                    "options": [
+                        {"value": "freestyle", "label": "自由风格"},
+                        {"value": "hiphop", "label": "HipHop"},
+                        {"value": "jazz", "label": "Jazz"},
+                        {"value": "kpop", "label": "K-Pop"},
+                        {"value": "chinese", "label": "中国舞"},
+                        {"value": "ballet", "label": "芭蕾"},
+                    ],
+                    "placeholder": "请选择舞蹈风格",
+                })
+
+            scenes.append({
+                "key": scene.key,
+                "label": scene.label,
+                "description": f"{scene.label}场景素材导入",
+                "icon": "",
+                "acceptedFileTypes": [ft["accept"] for ft in file_types],
+                "maxFileSize": 500 * 1024 * 1024,
+                "maxFiles": 20,
+                "fileTypes": file_types,
+                "maxTotalFiles": 20 if scene.key != "matrix" else 50,
+                "metadataFields": metadata_fields,
+                "supportsBatchApply": True,
+                "requiresBundleGroup": scene.key == "talent",
+            })
+        return envelope_ok({"scenes": scenes}, tid)
+
+    @app.post("/api/material/import")
+    def post_material_import(req: MaterialImportRequest, request: Request) -> Any:
+        tid = uuid.uuid4().hex
+        s = st(request)
+
+        try:
+            # 导入素材并创建 bundle
+            # 将 Pydantic 模型转为 dict
+            materials = [m.model_dump() for m in req.materials]
+            result = bundle_importer.import_materials(
+                s.conn,
+                s.bundles_dir,
+                scene=req.scene,
+                materials=materials,
+                request_id=req.requestId,
+            )
+
+            if result.get("accepted"):
+                # 把新 bundle 登记回场景的 bundle_group：场景 -> bundle 的映射
+                # 以 config/scenes.json 为准，不登记的话它只是磁盘上的孤儿目录。
+                config_dir = Path(str(policy_get("config_dir", "config", s.policy)))
+                registered: list[str] = []
+                for bundle in result.get("bundles") or []:
+                    version = str(bundle.get("bundleVersion") or "").strip()
+                    group = str(bundle.get("bundleGroup") or "default").strip() or "default"
+                    if not version:
+                        continue
+                    scene_registry.write_bundle_group_version(
+                        config_dir, req.scene, group, version)
+                    registered.append(version)
+                if registered:
+                    request.app.state.scene_catalog = scene_registry.load_catalog(config_dir)
+
+                # 若当前正播放该场景：刷新索引与指针，让新素材立刻可见
+                if s.scene == req.scene:
+                    catalog: scene_registry.SceneCatalog = request.app.state.scene_catalog
+                    scene_config = catalog.get(req.scene)
+                    available, _missing = _available_scene_versions(
+                        s.bundles_dir, list(scene_config.bundle_versions))
+                    if available:
+                        taxonomy = _taxonomy(s)
+                        bundle_indexes = _build_bundle_indexes(s.bundles_dir, available, taxonomy)
+                        if bundle_indexes:
+                            s.bundle_indexes = bundle_indexes
+                            s.current_bundle_version = available[0]
+                            bundle_importer.switch_scene_pointer(
+                                s.bundles_dir, available[0],
+                                extra={"scene": scene_config.key,
+                                       "bundle_versions": available})
+                            s.active = bundle_importer.read_active(s.bundles_dir)
+
+                return envelope_ok(result, tid)
+            else:
+                errors = "; ".join(str(e.get("error", "")) for e in result.get("errors", []))
+                return envelope_err(422, "导入失败: " + errors, tid)
+        except Exception as exc:
+            return envelope_err(500, f"导入异常: {exc}", tid)
+
     @app.post("/api/scene/switch")
     def post_scene_switch(req: SceneSwitchRequest, request: Request) -> Any:
         tid = uuid.uuid4().hex
@@ -943,27 +1438,72 @@ def create_app(state: BState | None = None) -> FastAPI:
             scene = catalog.get(req.scene.strip())
         except KeyError as exc:
             return envelope_err(422, str(exc), tid)
-        if scene.key == s.scene and _scene_pointer_matches(s, scene):
-            return envelope_ok(_scene_result(scene), tid)
+
         if not scene.configured:
+            # 未配置场景：清空运行时，但保留磁盘上的 ACTIVE 指针
             s.active = None
             s.indexes = {}
+            s.bundle_indexes = {}
+            s.current_bundle_version = None
             s.scene = scene.key
             request.app.state.ws_hub.publish(
-                "status", {"scene": scene.key, "bundle_version": None})
-            return envelope_ok(_scene_result(scene), tid)
-        version = str(scene.bundle_version)
+                "status", {"scene": scene.key, "primary_bundle_version": None, "bundle_versions": []})
+            return envelope_ok(_scene_result(scene, []), tid)
+
+        # 场景 -> bundle 的映射来自 config/scenes.json 的 bundle_group
+        declared = list(scene.bundle_versions)
+        available, missing = _available_scene_versions(s.bundles_dir, declared)
+        if not available:
+            return envelope_err(
+                422, "scene switch refused: bundle not found: " + ", ".join(missing), tid)
+
+        # 为该场景每个 bundle 单独构建五索引（不再合并跨 bundle clips）
+        taxonomy = _taxonomy(s)
         try:
-            indexes = selector.load_indexes(s.bundles_dir / version, _taxonomy(s))
-            bundle_importer.switch_scene_pointer(s.bundles_dir, version)
+            bundle_indexes = _build_bundle_indexes(s.bundles_dir, available, taxonomy)
         except (OSError, ValueError, IndexError_) as exc:
             return envelope_err(422, f"scene switch refused: {exc}", tid)
+        if not bundle_indexes:
+            return envelope_err(422, "scene switch refused: scene has no usable clips", tid)
+
+        # 解析目标 bundle_version：优先显式指定的 bundle_version > bundle_group > 当前 bundle > 第一个可用
+        target_version: str | None = None
+        if req.bundle_version and req.bundle_version in bundle_indexes:
+            target_version = req.bundle_version
+        elif req.bundle_group:
+            # 通过 bundle_group 名称查找对应的 version
+            for g in scene.bundle_groups:
+                if g.name == req.bundle_group and g.bundle_version in bundle_indexes:
+                    target_version = g.bundle_version
+                    break
+        if not target_version:
+            # 同场景再次切换：保持当前 bundle；首次进入：用第一个可用
+            if s.scene == scene.key and s.current_bundle_version in bundle_indexes:
+                target_version = s.current_bundle_version
+            else:
+                target_version = available[0]
+
+        # ACTIVE 指针指向选中的 bundle
+        try:
+            bundle_importer.switch_scene_pointer(
+                s.bundles_dir, target_version,
+                extra={"scene": scene.key, "bundle_versions": available})
+        except (OSError, ValueError) as exc:
+            return envelope_err(422, f"scene switch refused: {exc}", tid)
+
         s.active = bundle_importer.read_active(s.bundles_dir)
-        s.indexes = indexes
+        s.bundle_indexes = bundle_indexes
+        s.current_bundle_version = target_version
+        # 兼容旧契约：state.indexes 始终是当前 bundle 的索引
+        if target_version in bundle_indexes:
+            s.indexes = bundle_indexes[target_version]
         s.scene = scene.key
         request.app.state.ws_hub.publish(
-            "status", {"scene": scene.key, "bundle_version": version})
-        return envelope_ok(_scene_result(scene), tid)
+            "status", {"scene": scene.key, "bundle_versions": available, "current_bundle_version": target_version})
+        result = _scene_result(scene, available)
+        if missing:
+            result["missing_bundle_versions"] = missing
+        return envelope_ok(result, tid)
 
     # ---- 运行时模式 + RTMP 流控制（增量能力） -------
     @app.get("/api/mode")

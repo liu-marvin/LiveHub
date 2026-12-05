@@ -50,19 +50,62 @@ def _read_json(path: Path) -> dict:
     return data
 
 
-def _active_manifest(root: Path) -> tuple[str, Path, list[dict]]:
+def _bundle_versions(active: dict) -> list[str]:
+    """ACTIVE 指针指向的场景 bundle 集合。
+
+    ``bundle_version`` 永远是真实 bundle 目录（指针是 manifest 的定位器）；
+    ``extra.bundle_versions`` 记录该场景合并的全部 bundle，媒体按来源
+    bundle 解析。扁平写法 ``bundle_versions`` 也接受，方便兼容旧写入方。
+    """
+    versions: list[str] = []
+    primary = str(active.get("bundle_version") or "").strip()
+    if primary:
+        versions.append(primary)
+    extra = active.get("extra")
+    raw = extra.get("bundle_versions") if isinstance(extra, dict) else None
+    if not isinstance(raw, list):
+        raw = active.get("bundle_versions")
+    if isinstance(raw, list):
+        for item in raw:
+            version = str(item or "").strip()
+            if (version and version not in versions
+                    and re.fullmatch(r"[A-Za-z0-9_.\-]+", version)):
+                versions.append(version)
+    return versions
+
+
+def _active_bundles(root: Path) -> tuple[str, list[tuple[str, Path, list[dict]]]]:
+    """读取 ACTIVE 指针指向的（主 bundle + 场景合并 bundle）及其 clips。"""
     active = _read_json(root / "active_bundle.json")
-    version = str(active.get("bundle_version") or "").strip()
-    if not version or not re.fullmatch(r"[A-Za-z0-9_.\-]+", version):
+    versions = _bundle_versions(active)
+    if not versions:
         raise ValueError("active_bundle.json has no usable bundle_version")
-    bundle_dir = (root / version).resolve()
-    if bundle_dir.parent != root.resolve():
-        raise ValueError("bundle_version escapes bundles_dir")
-    manifest = _read_json(bundle_dir / "manifest.json")
-    clips = manifest.get("clips")
-    if not isinstance(clips, list):
-        raise ValueError("manifest.clips must be a list")
-    return version, bundle_dir, [c for c in clips if isinstance(c, dict)]
+    bundles: list[tuple[str, Path, list[dict]]] = []
+    for index, version in enumerate(versions):
+        bundle_dir = (root / version).resolve()
+        if bundle_dir.parent != root.resolve():
+            if index == 0:
+                raise ValueError("bundle_version escapes bundles_dir")
+            continue
+        try:
+            manifest = _read_json(bundle_dir / "manifest.json")
+            clips = manifest.get("clips")
+            if not isinstance(clips, list):
+                raise ValueError("manifest.clips must be a list")
+        except (OSError, ValueError, TypeError):
+            if index == 0:
+                raise
+            continue
+        bundles.append((version, bundle_dir, [c for c in clips if isinstance(c, dict)]))
+    if not bundles:
+        raise ValueError("no readable bundle directory for the active pointer")
+    return versions[0], bundles
+
+
+def _active_manifest(root: Path) -> tuple[str, Path, list[dict]]:
+    """主 bundle 的 manifest（保持旧调用方的语义）。"""
+    version, bundles = _active_bundles(root)
+    return version, bundles[0][1], bundles[0][2]
 
 
 def _media_rel(clip: dict) -> str:
@@ -79,28 +122,62 @@ def _media_rel(clip: dict) -> str:
     return ""
 
 
+def _media_candidates(clip: dict) -> list[str]:
+    """媒体引用的候选相对路径。
+
+    主引用是 v2 的 ``media``（``clips/xxx.mp4``）。更早的导入产物只在
+    ``file`` 里记录 ``clips/`` 下的文件名，因此补一个候选 ``clips/<file>``，
+    否则这类 bundle 的切片会被误判为「媒体不可用」。
+    """
+    candidates: list[str] = []
+    primary = _media_rel(clip)
+    if primary:
+        candidates.append(primary)
+    legacy = clip.get("file")
+    if isinstance(legacy, str) and legacy.strip():
+        name = legacy.strip()
+        candidates.append(name if "/" in name else f"clips/{name}")
+    return candidates
+
+
 def _resolve_media(bundle_dir: Path, clip: dict) -> Path | None:
-    rel = _media_rel(clip)
-    if not rel or "://" in rel or rel.startswith(("/", "\\")) or "\\" in rel:
-        return None
-    if ".." in Path(rel).parts or Path(rel).suffix.lower() not in _ALLOWED_SUFFIXES:
-        return None
-    candidate = (bundle_dir / rel).resolve()
-    try:
-        candidate.relative_to(bundle_dir)
-    except ValueError:
-        return None
-    return candidate if candidate.is_file() else None
+    for rel in _media_candidates(clip):
+        if not rel or "://" in rel or rel.startswith(("/", "\\")) or "\\" in rel:
+            continue
+        if ".." in Path(rel).parts or Path(rel).suffix.lower() not in _ALLOWED_SUFFIXES:
+            continue
+        candidate = (bundle_dir / rel).resolve()
+        try:
+            candidate.relative_to(bundle_dir)
+        except ValueError:
+            continue
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def _clip_entry(bundle_dir: Path, clip: dict) -> dict:
     cid = str(clip.get("clip_id") or "").strip()
     media = _resolve_media(bundle_dir, clip)
     semantic = clip.get("semantic") if isinstance(clip.get("semantic"), dict) else {}
+    # 报告实际解析到的相对路径（旧产物只有 ``file`` 字段时也能如实呈现）
+    media_ref = _media_rel(clip)
+    if media is not None:
+        try:
+            media_ref = media.relative_to(bundle_dir).as_posix()
+        except ValueError:
+            pass
+    elif not media_ref:
+        # 媒体存在但后缀不在 <video> 可播范围内（例如纯音频 .mp3）：
+        # 仍如实给出引用，让前端知道这条为什么 unavailable。
+        legacy = clip.get("file")
+        if isinstance(legacy, str) and legacy.strip():
+            name = legacy.strip()
+            media_ref = name if "/" in name else f"clips/{name}"
     return {
         "clip_id": cid,
         "url": f"{_PREVIEW_PATH}/{cid}" if _CLIP_ID_RE.fullmatch(cid) else None,
-        "media": _media_rel(clip),
+        "media": media_ref,
         "bytes": media.stat().st_size if media else 0,
         "available": media is not None,
         "intent": semantic.get("intent"),
@@ -199,13 +276,17 @@ def _stream(path: Path, method: str, range_header: str | None,
 
 def _list_response(policy: dict | None, trace_id: str) -> Response:
     try:
-        version, bundle_dir, clips = _active_manifest(_bundles_root(policy))
+        version, bundles = _active_bundles(_bundles_root(policy))
     except (OSError, ValueError, TypeError) as exc:
         return _err(404, f"no active bundle with readable manifest: {exc}", trace_id)
-    entries = [_clip_entry(bundle_dir, c) for c in clips]
+    entries: list[dict] = []
+    for _bundle_version, bundle_dir, clips in bundles:
+        for clip in clips:
+            entries.append(_clip_entry(bundle_dir, clip))
     entries = [e for e in entries if e["clip_id"] and _CLIP_ID_RE.fullmatch(e["clip_id"])]
     return JSONResponse(content=envelope_ok({
         "bundle_version": version,
+        "bundle_versions": [v for v, _dir, _clips in bundles],
         "carrier": "local_mp4",
         "live_stream": False,
         "range_supported": True,
@@ -230,25 +311,31 @@ def handle(path: str, method: str, headers: dict[str, str] | None,
     if "/" in suffix or not _CLIP_ID_RE.fullmatch(suffix):
         return _err(404, f"unknown preview clip: {suffix}", trace_id)
     try:
-        _version, bundle_dir, clips = _active_manifest(_bundles_root(policy))
+        _version, bundles = _active_bundles(_bundles_root(policy))
     except (OSError, ValueError, TypeError) as exc:
         return _err(404, f"no active bundle with readable manifest: {exc}", trace_id)
-    for clip in clips:
-        if str(clip.get("clip_id") or "").strip() != suffix:
-            continue
-        media = _resolve_media(bundle_dir, clip)
-        if media is None:
-            return _err(404, f"media for {suffix} is unavailable or outside the bundle", trace_id)
-        raw = headers or {}
-        return _stream(media, method, raw.get("range") or raw.get("Range"), trace_id)
+    known = False
+    for _bundle_version, bundle_dir, clips in bundles:
+        for clip in clips:
+            if str(clip.get("clip_id") or "").strip() != suffix:
+                continue
+            known = True
+            media = _resolve_media(bundle_dir, clip)
+            if media is None:
+                continue
+            raw = headers or {}
+            return _stream(media, method, raw.get("range") or raw.get("Range"), trace_id)
+    if known:
+        return _err(404, f"media for {suffix} is unavailable or outside the bundle", trace_id)
     return _err(404, f"unknown preview clip: {suffix}", trace_id)
 
 
 def probe(policy: dict | None) -> dict[str, Any]:
     """供 /ready 式诊断使用的低成本只读事实（不读取媒体字节）。"""
     try:
-        version, bundle_dir, clips = _active_manifest(_bundles_root(policy))
-        ready = sum(1 for c in clips if _resolve_media(bundle_dir, c) is not None)
+        version, bundles = _active_bundles(_bundles_root(policy))
+        ready = sum(1 for _v, bundle_dir, clips in bundles
+                    for c in clips if _resolve_media(bundle_dir, c) is not None)
         return {"preview_media": True, "preview_bundle": version,
                 "preview_available_clips": ready, "preview_range": True}
     except (OSError, ValueError, TypeError):

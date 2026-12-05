@@ -1,12 +1,14 @@
-import type { ReactNode } from 'react';
+import type { ReactNode, CSSProperties } from 'react';
 
-export function Card({ title, badge, children }: {
+export function Card({ title, badge, children, className, style }: {
   title: string;
   badge?: ReactNode;
   children: ReactNode;
+  className?: string;
+  style?: CSSProperties;
 }) {
   return (
-    <section className="card">
+    <section className={`card ${className ?? ''}`} style={style}>
       <h2 className={badge === undefined ? undefined : 'card-title'}>
         <span>{title}</span>
         {badge === undefined ? null : <span className="card-badge">{badge}</span>}

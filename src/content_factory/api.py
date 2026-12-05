@@ -595,6 +595,57 @@ def create_app(state: AppState | None = None) -> FastAPI:
                                     "generation_mode": s.generator.mode}, tid)
 
         out_dir = s.bundles_dir / f".staging-{bid.replace('-', '')[:12]}" / "clips"
+
+        # SSE 检查：Accept 头决定返回模式
+        accept_header = request.headers.get("accept", "")
+        wants_sse = "text/event-stream" in accept_header
+        has_agenerate = hasattr(s.generator, "agenerate") and callable(getattr(s.generator, "agenerate", None))
+
+        # SSE 流式响应分支
+        if wants_sse and has_agenerate:
+            from starlette.responses import StreamingResponse
+            import json as _json
+
+            async def event_stream():
+                try:
+                    agen = s.generator.agenerate(gen_req, str(out_dir))
+                    scripts_list: list = []
+                    async for event in agen:
+                        # script_done 事件：只转发
+                        # done 事件包含 scripts 列表，用于后续流水线
+                        if event["type"] == "done" and "scripts" in event:
+                            scripts_list = event["scripts"]
+                        yield f"data: {_json.dumps(event, ensure_ascii=False)}\n\n"
+
+                    # 有 scripts 时统一进入流水线
+                    if scripts_list:
+                        try:
+                            # 使用 helper 函数重建 Script 对象
+                            script_objects = [
+                                gen._make_script_from_info(gen_req, s, str(out_dir), idx=i)
+                                for i, s in enumerate(scripts_list)
+                            ]
+                            ctx = orch.dispatch_custom(
+                                s.conn, s.registry, s.ports, s.spec, str(s.bundles_dir),
+                                script_objects, batch_id=bid, trigger_source="manual", clock=s.clock,
+                                policy=s.policy)
+                            result = orch.run_batch(ctx)
+                            final_event = {
+                                "type": "done",
+                                "batch_id": bid,
+                                "job_ids": ctx.job_ids,
+                            }
+                            yield f"data: {_json.dumps(final_event, ensure_ascii=False)}\n\n"
+                        except Exception as exc:
+                            yield f"data: {_json.dumps({'type': 'error', 'message': f'pipeline failed: {exc}'}, ensure_ascii=False)}\n\n"
+                except gen.GenerationError as exc:
+                    yield f"data: {_json.dumps({'type': 'error', 'message': f'generation failed: {exc}'}, ensure_ascii=False)}\n\n"
+                except Exception as exc:
+                    yield f"data: {_json.dumps({'type': 'error', 'message': f'unexpected error: {exc}'}, ensure_ascii=False)}\n\n"
+
+            return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+        # 同步非 SSE 分支（原有逻辑）
         try:
             scripts = s.generator.generate(gen_req, str(out_dir))
         except gen.GenerationError as exc:

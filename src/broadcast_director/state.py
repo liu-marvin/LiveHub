@@ -27,7 +27,12 @@ class BState:
     bundles_dir: Path
     clock: FakeClock = field(default_factory=FakeClock)
     gate: ComplianceGate = field(default_factory=get_gate)
+    # 兼容旧代码：merged indexes（逐步废弃）
     indexes: dict = field(default_factory=dict)
+    # 新架构：每个 bundle_version 独立的索引 {version: indexes}
+    bundle_indexes: dict = field(default_factory=dict)
+    # 当前调度使用的 bundle_version（对应一个 bundle_group）
+    current_bundle_version: str | None = None
     active: dict | None = None
     scene: str = ""
     ready: bool = False

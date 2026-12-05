@@ -1,4 +1,4 @@
-import type { Envelope } from '../types';
+import type { Envelope, MaterialImportResponse, MaterialImportRequest, SceneImportConfig } from '../types';
 
 export class ApiError extends Error {
   constructor(
@@ -9,6 +9,27 @@ export class ApiError extends Error {
     super(message);
     this.name = 'ApiError';
   }
+}
+
+export async function getMaterialScenes(): Promise<{ scenes: SceneImportConfig[] }> {
+  return api('/api/material/scenes');
+}
+
+export async function importMaterial(request: MaterialImportRequest): Promise<MaterialImportResponse> {
+  return api('/api/material/import', { method: 'POST', body: JSON.stringify(request) });
+}
+
+export function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error(`读取文件失败: ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+export function generateRequestId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

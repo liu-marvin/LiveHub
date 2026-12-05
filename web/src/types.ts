@@ -1,5 +1,5 @@
 export type Mode = 'unconfigured' | 'live';
-export type View = 'A' | 'B' | 'audit' | 'alerts' | 'metrics' | 'dyhub';
+export type View = 'A' | 'B' | 'audit' | 'alerts' | 'metrics' | 'dyhub' | 'material';
 
 export interface Envelope<T> {
   code: number;
@@ -8,6 +8,42 @@ export interface Envelope<T> {
   trace_id: string;
   ts: string;
 }
+
+/** ===== SSE 进度事件类型（TypeScript + Python 共享）===== */
+export type SSEEventType = 'progress' | 'script_done' | 'done' | 'error';
+
+export interface SSEProgressEvent {
+  type: 'progress';
+  current: number;
+  total: number;
+  scene: string;
+  stage: string;
+  message?: string;
+}
+
+export interface SSEScriptDoneEvent {
+  type: 'script_done';
+  index: number;
+  clip_id: string;
+  scene: string;
+}
+
+export interface SSEDoneEvent {
+  type: 'done';
+  batch_id: string;
+  job_ids: string[];
+}
+
+export interface SSEErrorEvent {
+  type: 'error';
+  message: string;
+}
+
+export type SSEEvent =
+  | SSEProgressEvent
+  | SSEScriptDoneEvent
+  | SSEDoneEvent
+  | SSEErrorEvent;
 
 export interface StatusA {
   env: string;
@@ -80,6 +116,8 @@ export interface SceneParamsPayload {
   interruptible?: boolean;
   in_pose?: string;
   out_pose?: string;
+  // 才艺编舞模式
+  dance_style?: string;
 }
 
 export interface GeneratePayload {
@@ -90,6 +128,7 @@ export interface GeneratePayload {
   count: number;
   scene_params?: SceneParamsPayload;
   request_id?: string;
+  render_provider?: 'local' | 'vidu' | 'kling' | 'heygen' | 'openmotion' | 'dance';
 }
 
 export interface BatchPayload {
@@ -182,10 +221,17 @@ export interface SceneEventPreset {
   intent: string;
 }
 
+export interface BundleGroupInfo {
+  name: string;
+  bundle_version: string;
+}
+
 export interface SceneInfo {
   key: string;
   label: string;
-  bundle_version: string | null;
+  primary_bundle_version: string | null;   // 主 bundle 版本（第一个 bundle_group 的版本）
+  bundle_versions?: string[];              // 所有版本的扁平列表
+  bundle_groups?: BundleGroupInfo[];       // 分组详情
   event_library: string | null;
   configured: boolean;
   events: SceneEventPreset[];
@@ -200,7 +246,9 @@ export interface SceneCatalog {
 export interface SceneSwitchResult {
   scene: string;
   label: string;
-  bundle_version: string | null;
+  primary_bundle_version: string | null;
+  bundle_versions?: string[];
+  bundle_groups?: BundleGroupInfo[];
   configured: boolean;
   events: SceneEventPreset[];
 }
@@ -213,4 +261,53 @@ export interface ClipMetrics {
   top_clips: Array<{ clip_id: string; count: number }>;
   top_unmatched_phrases: Array<{ trigger_phrase: string; count: number }>;
   source: string;
+}
+
+/** ===== 素材导入相关类型 ===== */
+export type SceneKey = 'ecommerce' | 'talent' | 'chitchat' | 'knowledge' | 'local' | 'matrix';
+
+export interface MaterialFile {
+  id: string;
+  name: string;
+  type: 'video' | 'audio' | 'image' | 'document';
+  size: number;
+  file: File;
+  metadata: MaterialMetadata;
+  error?: string;
+  previewUrl?: string;
+  typeLabel?: string;
+}
+
+export interface MaterialMetadata {
+  clipCategory?: string;
+  action?: string;
+  triggerPhrases?: string | string[];
+  hasVariableInfo?: boolean;
+  interruptible?: boolean;
+  inPose?: string;
+  outPose?: string;
+  danceStyle?: string;
+  [key: string]: unknown;
+}
+
+// Re-export from materialImportConfig for consistency
+export type { SceneImportConfig, MetadataFieldDef, FileTypeGroup } from './pages/materialImportConfig';
+
+export interface MaterialImportRequest {
+  scene: string;
+  materials: Array<{
+    fileName: string;
+    fileType: string;
+    fileSize: number;
+    fileData: string;
+    metadata: MaterialMetadata;
+  }>;
+  requestId: string;
+}
+
+export interface MaterialImportResponse {
+  accepted: boolean;
+  importedBundleCount: number;
+  bundles?: Array<{ bundleVersion: string; clips: Array<{ clipId: string; clipCategory?: string; action?: string; fileName: string }> }>;
+  errors?: Array<{ fileName: string; error: string }>;
 }

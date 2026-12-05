@@ -85,6 +85,19 @@ def _content_sha_b(checksums: dict[str, str]) -> str:
     ).hexdigest()
 
 
+def _write_checksums(root: Path) -> dict[str, str]:
+    """按磁盘实际内容写 CHECKSUMS（相对路径，POSIX 分隔符）。
+
+    键必须是 ``clips/<file>`` 这类相对路径：``_actual_files_b`` 产出的
+    就是这种形状，两者不一致会让 ``verify_bundle_payload`` 判定
+    ``set(checksums) != set(actual)`` 而整包拒收。
+    """
+    actual = _actual_files_b(root)
+    lines = [f"{digest}  {name}" for name, digest in sorted(actual.items())]
+    (root / CHECKSUMS_FILE).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return actual
+
+
 def _is_hex64(sha: Any) -> bool:
     return isinstance(sha, str) and len(sha) == 64 and all(c in _HEX for c in sha)
 
@@ -480,6 +493,210 @@ def import_bundle(
     return result
 
 
+def import_materials(
+    conn: sqlite3.Connection,
+    root: str | Path,
+    *,
+    scene: str,
+    materials: list[dict],
+    request_id: str,
+    taxonomy: dict | None = None,
+    policy: dict | None = None,
+    trace_id: str | None = None,
+    actor: str = "material_import",
+    actor_role: str = "gate",
+    actor_source: str = "gate",
+) -> dict[str, Any]:
+    """从素材文件创建 bundle 并导入。
+
+    才艺场景支持按 bundle_group 分组（音乐/舞蹈分离），其他场景创建单一 bundle。
+    """
+    import base64
+    from datetime import datetime
+
+    bundles = Path(root)
+    env = str(server_snapshot()["env"])
+    start_ns = stamp_mono()
+    request_ts = wall_ms()
+    eff_trace = (trace_id.strip() if trace_id and trace_id.strip()
+                 else make_key("BND", "import", scene, request_id))
+
+    def block(reason: str, bundle_versions: list[str] | None = None) -> dict[str, Any]:
+        """整 bundle 拒绝：返回失败结果。"""
+        return {
+            "accepted": False,
+            "importedBundleCount": 0,
+            "bundles": [],
+            "errors": [{"fileName": m.get("fileName", "unknown"), "error": reason} for m in materials]
+        }
+
+    tax = taxonomy if taxonomy is not None else _taxonomy(policy)
+
+    # 按 bundle_group 分组（才艺场景），或全部放入单一 bundle
+    groups: dict[str, list[dict]] = {}
+    for m in materials:
+        bundle_group = m.get("bundleGroup") or "default"
+        if bundle_group not in groups:
+            groups[bundle_group] = []
+        groups[bundle_group].append(m)
+
+    all_bundles: list[dict] = []
+    total_clips = 0
+
+    for bundle_group, group_materials in groups.items():
+        # 生成 bundle 版本号：scene + group + timestamp
+        timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        if bundle_group == "default":
+            bundle_version = f"v-{scene}-{timestamp}"
+        else:
+            bundle_version = f"v-{scene}-{bundle_group}-{timestamp}"
+
+        bundle_dir = bundles / bundle_version
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+
+        # 创建 clips 目录
+        clips_dir = bundle_dir / "clips"
+        clips_dir.mkdir(parents=True, exist_ok=True)
+
+        # 处理每个素材文件
+        clips = []
+
+        for idx, material in enumerate(group_materials):
+            file_type = material["fileType"]
+            file_data_b64 = material["fileData"]
+            metadata = material["metadata"]
+
+            # 解码 base64 并保存文件
+            file_data = base64.b64decode(file_data_b64)
+            # 根据文件类型确定扩展名
+            ext_map = {
+                "video": ".mp4",
+                "audio": ".mp3",
+                "image": ".jpg",
+                "document": ".pdf",
+            }
+            ext = ext_map.get(file_type, "")
+            clip_id = f"{scene}-{bundle_group}-{idx}-{timestamp}"
+            clip_filename = f"{clip_id}{ext}"
+            clip_path = clips_dir / clip_filename
+
+            with open(clip_path, "wb") as f:
+                f.write(file_data)
+
+            # 计算校验和
+            clip_sha256 = hashlib.sha256(file_data).hexdigest()
+
+            # 构建 clip 元数据（包含 build_five_indexes 期望的 semantic 结构）
+            clip_category = metadata.get("clipCategory", "opening")
+            action = metadata.get("action", "")
+            trigger_phrases = metadata.get("triggerPhrases", [])
+            if isinstance(trigger_phrases, str):
+                trigger_phrases = [p.strip() for p in trigger_phrases.split("\n") if p.strip()]
+
+            product_id = metadata.get("productId", None)
+            # 允许前端显式指定 role 和 intent，用于调度匹配
+            role = metadata.get("role", "single")
+            intent = metadata.get("intent", action or clip_category)
+
+            # 构建 semantic 结构（兼容 build_five_indexes）
+            semantic = {
+                "clip_id": clip_id,
+                "intent": intent,
+                "role": role,
+                "topic": clip_category,
+                "kind": "speech",
+                "clip_category": clip_category,
+                "trigger_phrases": trigger_phrases,
+                "product_id": product_id,
+                "transcript": "",
+                "in_seam": 0.4,
+                "out_seam": 0.4,
+            }
+
+            clip = {
+                "clip_id": clip_id,
+                # v2 契约用 media（bundle 目录内的相对路径），file 保留给旧读取方
+                "media": f"clips/{clip_filename}",
+                "media_sha256": clip_sha256,
+                "file": clip_filename,
+                "semantic": semantic,  # 供 build_five_indexes 使用
+                # 保留扁平字段供其他用途
+                "clip_category": clip_category,
+                "action": action,
+                "trigger_phrases": trigger_phrases,
+                "has_variable_info": metadata.get("hasVariableInfo", False),
+                "interruptible": metadata.get("interruptible", True),
+                "in_pose": metadata.get("inPose", ""),
+                "out_pose": metadata.get("outPose", ""),
+                "dance_style": metadata.get("danceStyle", ""),
+                "product_id": product_id,
+                "bundle_group": bundle_group,
+            }
+            clips.append(clip)
+
+        # 生成 manifest.json
+        manifest = {
+            "schema_version": "2.0.0",
+            "version": 2,
+            "bundle_version": bundle_version,
+            "scene": scene,
+            "bundle_group": bundle_group,
+            "created_at": wall_ms(),
+            "clip_count": len(clips),
+            "clips": clips,
+            "carrier": "local",
+            "label_carrier": "xmp",
+            "provider_mode": "real",
+        }
+        (bundle_dir / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+        # 生成 contracts/ 目录（空目录，后续可扩展）
+        contracts_dir = bundle_dir / "contracts"
+        contracts_dir.mkdir(parents=True, exist_ok=True)
+
+        # 生成 indexes.json
+        indexes = build_five_indexes(manifest, tax)
+        (bundle_dir / "indexes.json").write_text(
+            json.dumps(indexes, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+        # 最后写 CHECKSUMS：按磁盘实际内容（相对路径），与 A 侧校验口径一致
+        _write_checksums(bundle_dir)
+
+        # 写入审计
+        _write_import_audit(
+            conn, version=bundle_version, sha="",
+            result="pass", reason="material import",
+            trace_id=eff_trace, env=env, actor=actor, actor_role=actor_role,
+            actor_source=actor_source, request_ts_ms=request_ts,
+            effective_ts_ms=wall_ms(), latency_ms=mono_delta_ms(start_ns),
+            before_json=json.dumps({"active_pointer_read": False}, sort_keys=True),
+            after_json=json.dumps({
+                "result": "pass", "bundle_version": bundle_version,
+                "clip_count": len(clips), "active_pointer_written": False
+            }, ensure_ascii=False, sort_keys=True),
+        )
+
+        all_bundles.append({
+            "bundleVersion": bundle_version,
+            "bundleGroup": bundle_group,
+            "clips": [{"clipId": c["clip_id"],
+                       "clipCategory": c.get("clip_category"),
+                       "action": c.get("action"),
+                       "fileName": c["file"]} for c in clips]
+        })
+        total_clips += len(clips)
+
+    return {
+        "accepted": True,
+        "importedBundleCount": len(all_bundles),
+        "bundles": all_bundles,
+        "errors": None
+    }
+
+
 def rollback_bundle(
     conn: sqlite3.Connection,
     root: str | Path,
@@ -606,8 +823,40 @@ def rollback_bundle(
     return result
 
 
-def switch_scene_pointer(root: str | Path, bundle_version: str) -> dict[str, Any]:
-    """场景切换：校验目标后原子替换 ACTIVE 指针，不写 DB 投影。"""
+def _create_merged_bundle_dir(bundles: Path, scene_key: str, clips: list[dict],
+                              taxonomy: dict | None) -> tuple[str, dict, str]:
+    """（已废弃）创建合并 bundle 目录。
+
+    合并 bundle 不复制媒体文件，``clips/`` 始终是空目录：ACTIVE 指针一旦指向
+    它，``bundles/<version>/manifest.json`` 虽然可读，但任何 clip 的媒体都解析
+    不到，浏览器预览会报 “The element has no supported sources.”，推流也会
+    拿不到可播文件。
+
+    多 bundle 场景的正确做法是：指针仍指向一个**真实** bundle（主 bundle），
+    场景的完整 bundle 集合写在指针的 ``extra.bundle_versions`` 里，预览与推流
+    按 clip 的来源 bundle 解析媒体（见 console/preview.py 与
+    broadcast_director/streamer.py 的 ``_active_versions``）。
+
+    本函数仅保留签名以免历史调用直接崩溃；调用它会抛错，提醒调用方改用
+    ``switch_scene_pointer``。
+    """
+    raise RuntimeError(
+        f"merged bundle directory is not supported (scene={scene_key}); "
+        "point the ACTIVE pointer at a real bundle instead"
+    )
+
+
+def switch_scene_pointer(root: str | Path, bundle_version: str,
+                         *, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    """场景切换：校验目标后原子替换 ACTIVE 指针，不写 DB 投影。
+
+    ``bundle_version`` 必须指向真实存在的 bundle 目录：ACTIVE 指针是
+    ``bundles/<bundle_version>/manifest.json`` 的定位器。
+
+    ``extra`` 允许追加指针的扩展字段（写在 ``extra`` 子对象下，例如
+    ``scene`` 与 ``bundle_versions``），用于记录当前场景的 bundle 集合，
+    让只读方（console 预览、OBS 推流）能按来源 bundle 解析媒体路径。
+    """
     bundles = Path(root)
     version = str(bundle_version).strip()
     if not re.fullmatch(r"[A-Za-z0-9_.\-]+", version):
@@ -620,8 +869,6 @@ def switch_scene_pointer(root: str | Path, bundle_version: str) -> dict[str, Any
     if not pointer.is_file():
         raise ValueError("no ACTIVE pointer to switch from")
     old = json.loads(pointer.read_text(encoding="utf-8"))
-    if old.get("bundle_version") == version:
-        return old
     payload = dict(old)
     payload.update({
         "bundle_version": version,
@@ -631,5 +878,12 @@ def switch_scene_pointer(root: str | Path, bundle_version: str) -> dict[str, Any
         "state": "active",
         "env": str(server_snapshot()["env"]),
     })
+    for key, value in (extra or {}).items():
+        extensions = dict(payload.get("extra") or {})
+        extensions[key] = value
+        payload["extra"] = extensions
+    stable = {k: v for k, v in payload.items() if k != "activated_at_ms"}
+    if stable == {k: v for k, v in old.items() if k != "activated_at_ms"}:
+        return old
     _atomic_pointer(bundles, payload)
     return payload

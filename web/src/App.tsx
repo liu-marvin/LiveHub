@@ -6,6 +6,7 @@ import { ConsoleA } from './pages/ConsoleA';
 import { ConsoleB } from './pages/ConsoleB';
 import { AuditPage } from './pages/AuditPage';
 import { DyhubPage } from './pages/DyhubPage';
+import { MaterialImport } from './pages/MaterialImport';
 
 export function App() {
   const [view, setView] = useState<View>('B');
@@ -60,6 +61,7 @@ export function App() {
         {view === 'alerts' ? <AuditPage kind="alerts" /> : null}
         {view === 'metrics' ? <AuditPage kind="metrics" /> : null}
         {view === 'dyhub' ? <DyhubPage /> : null}
+        {view === 'material' ? <MaterialImport /> : null}
       </main>
     </div>
   );

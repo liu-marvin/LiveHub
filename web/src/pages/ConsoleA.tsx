@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
 import { ApiError, get, post } from '../lib/api';
-import type { GeneratePayload, SceneParamsPayload, StatusA } from '../types';
+import type { GeneratePayload, SceneParamsPayload, StatusA, SSEEvent } from '../types';
 import { Card, ErrorText, Stat } from '../components/ui';
 
-type SceneKey = 'ecommerce' | 'talent' | 'chitchat' | 'knowledge' | 'local' | 'matrix';
+export type SceneKey = 'ecommerce' | 'talent' | 'chitchat' | 'knowledge' | 'local' | 'matrix';
 
 interface SceneForm {
   theme: string;
@@ -37,6 +37,9 @@ interface SceneForm {
   inPose: string;
   outPose: string;
   background: string;
+  // 才艺编舞模式新增字段
+  dance_mode: boolean;
+  dance_style: string;
 }
 
 interface CategoryOption {
@@ -223,6 +226,8 @@ function emptyForm(): SceneForm {
     productId: '', clipCategory: '', action: '', triggerPhrases: '',
     hasVariableInfo: false, interruptible: false, inPose: '', outPose: '',
     background: '',
+    dance_mode: false,
+    dance_style: 'freestyle',
   };
 }
 
@@ -308,7 +313,7 @@ function parseSkuOptions(text: string): SkuOption[] {
   });
 }
 
-export function ConsoleA({ onAssetsChanged }: { onAssetsChanged: () => void }) {
+export function ConsoleA({ onAssetsChanged: _onAssetsChanged }: { onAssetsChanged: () => void }) {
   const [status, setStatus] = useState<StatusA | null>(null);
   const [forms, setForms] = useState<Record<SceneKey, SceneForm>>(() => ({
     ecommerce: emptyForm(), talent: emptyForm(), chitchat: emptyForm(),
@@ -389,6 +394,8 @@ export function ConsoleA({ onAssetsChanged }: { onAssetsChanged: () => void }) {
       interruptible: form.interruptible,
       in_pose: form.inPose || undefined,
       out_pose: form.outPose || undefined,
+      // 才艺编舞模式参数
+      dance_style: form.dance_mode ? form.dance_style : undefined,
     };
     const theme = form.theme || form.productIntro || form.chatTopic
       || form.courseTopic || form.storeName || '';
@@ -398,8 +405,81 @@ export function ConsoleA({ onAssetsChanged }: { onAssetsChanged: () => void }) {
       scenes: [activeScene],
       scene_params: sceneParams,
       request_id: `web-gen-${Date.now()}`,
+      render_provider: form.dance_mode ? "dance" : "local",
     };
-    await run(() => post<unknown>('/api/generate', payload), onAssetsChanged);
+
+    setBusy(true);
+    setError("");
+    setResult("生成中...");
+
+    try {
+      // 使用 SSE 流式请求
+      const response = await fetch("/api/generate", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Accept": "text/event-stream",  // 请求 SSE
+        },
+        body: JSON.stringify(payload),
+      });
+
+      if (!response.ok) {
+        const err = await response.json();
+        throw new Error(err.message || "生成失败");
+      }
+
+      const reader = response.body?.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      if (reader) {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || "";
+
+          for (const line of lines) {
+            if (line.startsWith("data: ")) {
+              try {
+                const event: SSEEvent = JSON.parse(line.slice(6));
+                handleSSEEvent(event);
+              } catch {
+                // 忽略解析错误
+              }
+            }
+          }
+        }
+      }
+
+      // 最终结果已在 handleSSEEvent 中处理
+      await refresh();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // SSE 事件处理器
+  const handleSSEEvent = (event: SSEEvent) => {
+    switch (event.type) {
+      case "progress":
+        const sceneLabel = SCENES.find((s) => s.key === event.scene)?.label ?? event.scene;
+        setResult(`正在生成第 ${event.current}/${event.total} 个片段（${sceneLabel}）：${event.message || ""}`);
+        break;
+      case "script_done":
+        setResult((prev: string) => prev + `\n✓ 片段 ${event.index + 1} 完成: ${event.clip_id}`);
+        break;
+      case "done":
+        setResult(`生成完成！batch_id: ${event.batch_id}, job_ids: ${event.job_ids.join(", ")}`);
+        break;
+      case "error":
+        setError(event.message);
+        break;
+    }
   };
 
   return (

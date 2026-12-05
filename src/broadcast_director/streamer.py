@@ -224,32 +224,71 @@ def _as_rel_path(value: Any) -> str:
     return ""
 
 
+def _active_versions(active: dict | None) -> list[str]:
+    """场景多 bundle：``extra.bundle_versions`` 列出该场景所有版本。
+
+    单 bundle 场景回退到 ``bundle_version``；扁平写法 ``bundle_versions``
+    也接受，方便兼容旧写入方。
+    """
+    versions: list[str] = []
+    primary = str((active or {}).get("bundle_version") or "").strip()
+    if primary:
+        versions.append(primary)
+    extra = (active or {}).get("extra")
+    raw = extra.get("bundle_versions") if isinstance(extra, dict) else None
+    if not isinstance(raw, list):
+        raw = (active or {}).get("bundle_versions")
+    if isinstance(raw, list):
+        for item in raw:
+            version = str(item or "").strip()
+            if version and version not in versions:
+                versions.append(version)
+    return versions
+
+
+def _media_candidates(clip: dict) -> list[str]:
+    """媒体引用的候选相对路径。
+
+    主引用是 v2 的 ``media``（``clips/xxx.mp4``）。更早的导入产物只在
+    ``file`` 里记录 ``clips/`` 下的文件名，因此补一个候选 ``clips/<file>``。
+    """
+    candidates: list[str] = []
+    primary = _as_rel_path(clip.get("media")) or _as_rel_path(clip.get("path"))
+    if primary:
+        candidates.append(primary)
+    legacy = clip.get("file")
+    if isinstance(legacy, str) and legacy.strip():
+        name = legacy.strip()
+        candidates.append(name if "/" in name else f"clips/{name}")
+    return candidates
+
+
 def _clip_path(bundles_dir: Path, active: dict | None, clip_id: str) -> Path | None:
     if not active:
         return None
-    version = active.get("bundle_version")
-    if not version:
-        return None
-    root = (Path(bundles_dir) / str(version)).resolve()
-    manifest = root / "manifest.json"
-    if not manifest.exists():
-        return None
-    try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    for c in data.get("clips", []):
-        if str(c.get("clip_id")) != str(clip_id):
+
+    for version in _active_versions(active):
+        root = (Path(bundles_dir) / str(version)).resolve()
+        manifest = root / "manifest.json"
+        if not manifest.exists():
             continue
-        rel = _as_rel_path(c.get("media")) or _as_rel_path(c.get("path"))
-        if not rel or "://" in rel or rel.startswith("/"):
-            return None
-        candidate = (root / rel).resolve()
         try:
-            candidate.relative_to(root)
-        except ValueError:
-            return None
-        return candidate if candidate.is_file() else None
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for c in data.get("clips", []):
+            if str(c.get("clip_id")) != str(clip_id):
+                continue
+            for rel in _media_candidates(c):
+                if not rel or "://" in rel or rel.startswith("/"):
+                    continue
+                candidate = (root / rel).resolve()
+                try:
+                    candidate.relative_to(root)
+                except ValueError:
+                    continue
+                if candidate.is_file():
+                    return candidate
     return None
 
 
@@ -281,24 +320,26 @@ def _is_media_playing() -> bool:
 
 
 def _get_clip_interruptible(bundles_dir: Path, active: dict | None, clip_id: str) -> bool:
-    """从 manifest 读取切片的 interruptible 标志（默认 False，不可打断）。"""
+    """从 manifest 读取切片的 interruptible 标志（默认 False，不可打断）。
+
+    支持场景多 bundle：跨 ``extra.bundle_versions`` 查找。
+    """
     if not active:
         return False
-    version = active.get("bundle_version")
-    if not version:
-        return False
-    manifest_path = Path(bundles_dir) / str(version) / "manifest.json"
-    if not manifest_path.exists():
-        return False
-    try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    for c in data.get("clips", []):
-        if str(c.get("clip_id")) != str(clip_id):
+
+    for version in _active_versions(active):
+        manifest_path = Path(bundles_dir) / str(version) / "manifest.json"
+        if not manifest_path.exists():
             continue
-        semantic = c.get("semantic") or {}
-        return bool(semantic.get("interruptible", False))
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for c in data.get("clips", []):
+            if str(c.get("clip_id")) != str(clip_id):
+                continue
+            semantic = c.get("semantic") or {}
+            return bool(semantic.get("interruptible", False))
     return False
 
 
@@ -509,18 +550,24 @@ def _next_clip_id(bundles_dir: Path, active: dict[str, Any] | None,
                   current: str) -> str:
     """按 manifest 顺序取下一条切片；无可用切片或 current 不在清单时返回空串。
 
-    不再兜底返回 ids[0]，避免 current 为空/跨 bundle 不匹配时误切到第一个片段。
+    场景由多个 bundle 组成时，播放顺序是各 bundle manifest 顺序的拼接，
+    跨 bundle 也能续播。不再兜底返回 ids[0]，避免 current 为空/跨 bundle
+    不匹配时误切到第一个片段。
     """
-    version = (active or {}).get("bundle_version")
-    if not version:
+    versions = _active_versions(active)
+    if not versions:
         return ""
-    manifest = Path(bundles_dir) / str(version) / "manifest.json"
-    try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise RuntimeError(f"manifest unreadable: {exc}") from exc
-    ids = [str(c["clip_id"]) for c in data.get("clips", [])
-           if isinstance(c, dict) and c.get("clip_id")]
+    ids: list[str] = []
+    for version in versions:
+        manifest = Path(bundles_dir) / str(version) / "manifest.json"
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            if len(versions) == 1:
+                raise RuntimeError(f"manifest unreadable: {exc}") from exc
+            continue
+        ids.extend(str(c["clip_id"]) for c in data.get("clips", [])
+                   if isinstance(c, dict) and c.get("clip_id"))
     if not ids:
         return ""
     if current in ids:

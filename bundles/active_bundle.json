@@ -1,8 +1,15 @@
 {
-  "activated_at_ms": 1796293733683,
-  "bundle_version": "v-talentda-aab9cdd5684e",
-  "content_sha256": "5ad6c721f2d6bd72d667d247627ffbebc611f01e9c3e7b2b608f8d4e2f6f6d62",
+  "activated_at_ms": 1796459730891,
+  "bundle_version": "v-talent-20261205150107",
+  "content_sha256": "03b28b3b374f3574986effab0c475fc5f8068f6d8fe7f4c9307738adad519c1c",
   "env": "LIVE",
+  "extra": {
+    "bundle_versions": [
+      "v-talent-20261205150107",
+      "v-talentda-aab9cdd5684e"
+    ],
+    "scene": "talent"
+  },
   "prev_version": "v-BND05b48-426ae8d4e7cf",
   "state": "active"
 }

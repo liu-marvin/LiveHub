@@ -834,7 +834,8 @@ export function ConsoleB({
       currentSeqRef.current = 0;
       setClipId('');
       setScenes((prev) => prev.map((scene) => scene.key === result.scene
-        ? { ...scene, bundle_version: result.bundle_version,
+        ? { ...scene, primary_bundle_version: result.primary_bundle_version,
+            bundle_versions: result.bundle_versions,
             configured: result.configured, events: result.events }
         : scene));
       setCurrentScene(result.scene);
@@ -846,9 +847,10 @@ export function ConsoleB({
       await refresh();
       const clip = clipsRef.current[0];
       if (result.configured && clip) playClip(clip.clip_id, 'scene.switch');
+      const versions = result.bundle_versions?.length ? result.bundle_versions.join(', ') : (result.primary_bundle_version ?? '未配置资源');
       appendLog({
         type: 'scene.switch',
-        message: `${result.scene} · ${result.bundle_version ?? '未配置资源'}`,
+        message: `${result.scene} · ${versions}`,
         at: Date.now(),
       });
     } catch (caught) {
@@ -1027,7 +1029,13 @@ export function ConsoleB({
         </div>
         <p className="hint">
           {currentScene
-            ? `当前资源：${scenes.find((scene) => scene.key === currentScene)?.bundle_version ?? '未配置'} · 事件预设 ${presets.length} 条`
+            ? (() => {
+                const scene = scenes.find((s) => s.key === currentScene);
+                const versions = scene?.bundle_versions?.length
+                  ? scene.bundle_versions.join(', ')
+                  : (scene?.primary_bundle_version ?? '未配置');
+                return `当前资源：${versions} · 事件预设 ${presets.length} 条`;
+              })()
             : '正在加载场景…'}
           {switchingScene ? ' · 切换中…' : ''}
         </p>

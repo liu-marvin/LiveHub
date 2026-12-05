@@ -13,6 +13,7 @@ interface ShellProps {
 const NAV: Array<{ key: View; label: string }> = [
   { key: 'A', label: '切片工厂' },
   { key: 'B', label: '播出导演' },
+  { key: 'material', label: '素材导入' },
   { key: 'audit', label: '审计' },
   { key: 'alerts', label: '告警' },
   { key: 'metrics', label: '命中看板' },

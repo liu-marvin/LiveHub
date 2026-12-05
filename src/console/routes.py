@@ -63,6 +63,8 @@ _RULES: tuple[_Rule, ...] = (
     _Rule("/api/bundle/rollback", "B"),                     # 强制 B (20)
     _Rule("/api/scene/switch", "B"),                        # 场景切换（写）
     _Rule("/api/scenes", "B", allow_retry=True),            # 场景注册表（读）
+    _Rule("/api/material/scenes", "B", allow_retry=True),   # 素材导入场景配置（读）
+    _Rule("/api/material/import", "B"),                     # 素材导入（写）
     _Rule("/api/emergency_stop", "B"),
     _Rule(DEBUG_ACTIVE_BUNDLE_PATH, "local", allow_retry=True),
     _Rule(DEBUG_RATELIMIT_PATH, "local", allow_retry=True),

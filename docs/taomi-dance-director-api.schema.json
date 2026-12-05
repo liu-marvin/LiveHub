@@ -1,0 +1,427 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://taomi-dance-director.example.com/api/schema.json",
+  "title": "taomi-dance-director API Contract",
+  "description": "HTTP API 契约 for taomi-dance-director 编舞生成服务",
+  "version": "1.0.0",
+  "type": "object",
+  "definitions": {
+    "DanceStyle": {
+      "type": "string",
+      "enum": [
+        "freestyle",
+        "hiphop",
+        "kpop",
+        "jazz",
+        "ballet",
+        "contemporary",
+        "locking",
+        "popping",
+        "house",
+        "waacking"
+      ],
+      "description": "舞蹈风格"
+    },
+    "CameraAngle": {
+      "type": "string",
+      "enum": [
+        "close_up",
+        "medium",
+        "wide",
+        "low_angle",
+        "high_angle",
+        "tracking",
+        "static",
+        "drone"
+      ],
+      "description": "镜头角度/镜头建议"
+    },
+    "MusicSection": {
+      "type": "string",
+      "enum": [
+        "intro",
+        "verse",
+        "chorus",
+        "bridge",
+        "outro",
+        "drop",
+        "breakdown"
+      ],
+      "description": "音乐结构段落类型"
+    },
+    "JobStatus": {
+      "type": "string",
+      "enum": ["pending", "running", "completed", "failed"],
+      "description": "任务状态"
+    },
+    "Difficulty": {
+      "type": "string",
+      "enum": ["easy", "medium", "hard", "expert"],
+      "description": "编舞难度等级"
+    },
+    "ChoreographyMove": {
+      "type": "object",
+      "title": "ChoreographyMove",
+      "description": "单个编舞动作",
+      "required": ["beat", "move", "camera", "duration", "intensity"],
+      "properties": {
+        "beat": {
+          "type": "number",
+          "minimum": 0,
+          "description": "相对音乐开始的秒数"
+        },
+        "move": {
+          "type": "string",
+          "description": "动作描述（中文或英文）"
+        },
+        "camera": {
+          "$ref": "#/definitions/CameraAngle"
+        },
+        "duration": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "动作持续秒数"
+        },
+        "intensity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "动作强度/幅度 (0-1)"
+        }
+      },
+      "additionalProperties": false
+    },
+    "VideoPromptSegment": {
+      "type": "object",
+      "title": "VideoPromptSegment",
+      "description": "视频生成提示词分段",
+      "required": ["prompt", "start_time", "end_time"],
+      "properties": {
+        "prompt": {
+          "type": "string",
+          "description": "视频生成正向提示词"
+        },
+        "negative_prompt": {
+          "type": "string",
+          "description": "反向提示词"
+        },
+        "start_time": {
+          "type": "number",
+          "minimum": 0,
+          "description": "片段开始秒数"
+        },
+        "end_time": {
+          "type": "number",
+          "minimum": 0,
+          "description": "片段结束秒数"
+        },
+        "camera_hint": {
+          "type": "string",
+          "description": "镜头建议提示"
+        },
+        "lighting_hint": {
+          "type": "string",
+          "description": "灯光建议提示"
+        }
+      },
+      "additionalProperties": false
+    },
+    "MusicStructureSection": {
+      "type": "object",
+      "title": "MusicStructureSection",
+      "description": "音乐结构段落",
+      "required": ["section", "start", "end"],
+      "properties": {
+        "section": {
+          "$ref": "#/definitions/MusicSection"
+        },
+        "start": {
+          "type": "number",
+          "minimum": 0,
+          "description": "段落开始时间（秒）"
+        },
+        "end": {
+          "type": "number",
+          "minimum": 0,
+          "description": "段落结束时间（秒）"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ChoreographMetadata": {
+      "type": "object",
+      "title": "ChoreographMetadata",
+      "description": "编舞元数据",
+      "required": ["bpm", "structure", "difficulty", "key_frames"],
+      "properties": {
+        "bpm": {
+          "type": "number",
+          "minimum": 40,
+          "maximum": 200,
+          "description": "每分钟节拍数"
+        },
+        "structure": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/MusicStructureSection" },
+          "description": "音乐结构段落列表"
+        },
+        "difficulty": {
+          "$ref": "#/definitions/Difficulty"
+        },
+        "key_frames": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0 },
+          "description": "关键帧时间点列表（秒）"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ChoreographRequestOptions": {
+      "type": "object",
+      "title": "ChoreographRequestOptions",
+      "description": "编舞请求可选参数",
+      "properties": {
+        "camera_style": {
+          "type": "string",
+          "enum": ["dynamic", "static", "cinematic"],
+          "description": "镜头风格"
+        },
+        "intensity_curve": {
+          "type": "string",
+          "enum": ["steady", "build_up", "climax_middle", "wave"],
+          "description": "强度曲线类型"
+        },
+        "key_frame_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50,
+          "description": "期望关键帧数量"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ChoreographRequest": {
+      "type": "object",
+      "title": "ChoreographRequest",
+      "description": "POST /choreograph 请求体",
+      "required": ["music_url", "character_image", "style", "duration_s"],
+      "properties": {
+        "music_url": {
+          "type": "string",
+          "format": "uri",
+          "description": "音乐文件 URL (HTTP/HTTPS) 或 data URI base64"
+        },
+        "character_image": {
+          "type": "string",
+          "format": "uri",
+          "description": "人物形象图片 URL (HTTP/HTTPS) 或 data URI base64"
+        },
+        "background_image": {
+          "type": "string",
+          "format": "uri",
+          "description": "背景图片 URL (HTTP/HTTPS) 或 data URI base64，可选",
+          "default": ""
+        },
+        "style": {
+          "$ref": "#/definitions/DanceStyle"
+        },
+        "duration_s": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 60,
+          "description": "目标时长（秒）"
+        },
+        "callback_url": {
+          "type": "string",
+          "format": "uri",
+          "description": "异步回调 URL，任务完成时 POST 结果到此地址"
+        },
+        "options": {
+          "$ref": "#/definitions/ChoreographRequestOptions"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ChoreographResponse": {
+      "type": "object",
+      "title": "ChoreographResponse",
+      "description": "POST /choreograph 响应体（同步/异步统一结构）",
+      "required": ["job_id", "status", "progress"],
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "description": "异步任务 ID，用于轮询 GET /jobs/{job_id}"
+        },
+        "status": {
+          "$ref": "#/definitions/JobStatus"
+        },
+        "progress": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "任务进度百分比"
+        },
+        "choreography": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/ChoreographyMove" },
+          "default": [],
+          "description": "编舞动作列表（完成时返回）"
+        },
+        "video_prompts": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/VideoPromptSegment" },
+          "default": [],
+          "description": "视频生成提示词分段列表（完成时返回）"
+        },
+        "metadata": {
+          "$ref": "#/definitions/ChoreographMetadata",
+          "description": "编舞元数据（完成时返回）"
+        },
+        "error": {
+          "type": "string",
+          "description": "错误信息（失败时返回）"
+        }
+      },
+      "additionalProperties": false
+    },
+    "JobStatusResponse": {
+      "type": "object",
+      "title": "JobStatusResponse",
+      "description": "GET /jobs/{job_id} 轮询响应体",
+      "required": ["job_id", "status", "progress", "created_at", "updated_at"],
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "description": "任务 ID"
+        },
+        "status": {
+          "$ref": "#/definitions/JobStatus"
+        },
+        "progress": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "任务进度百分比"
+        },
+        "result": {
+          "$ref": "#/definitions/ChoreographResponse",
+          "description": "任务完成时的完整结果（status=completed 时存在）"
+        },
+        "error": {
+          "type": "string",
+          "description": "错误信息（status=failed 时存在）"
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "任务创建时间 (ISO 8601)"
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "任务最后更新时间 (ISO 8601)"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "paths": {
+    "/choreograph": {
+      "post": {
+        "summary": "创建编舞任务",
+        "description": "提交音乐、人物图片、风格等参数，生成编舞脚本与视频提示词。支持同步返回或异步轮询/回调。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/definitions/ChoreographRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "任务已创建/完成（同步模式）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/definitions/ChoreographResponse" }
+              }
+            }
+          },
+          "202": {
+            "description": "任务已接受，异步处理中",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/definitions/ChoreographResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": { "type": "string" },
+                    "details": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/jobs/{job_id}": {
+      "get": {
+        "summary": "轮询任务状态",
+        "description": "通过 job_id 查询异步编舞任务的执行进度与结果",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" },
+            "description": "任务 ID"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "任务状态与结果",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/definitions/JobStatusResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "任务不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
