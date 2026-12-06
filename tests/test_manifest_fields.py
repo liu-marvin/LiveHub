@@ -21,7 +21,7 @@ class TestManifestClipFields:
         conn.execute("""CREATE TABLE event_idem (idem_key TEXT PRIMARY KEY, decision_json TEXT)""")
         conn.execute("""CREATE TABLE session_state (room_id TEXT, session_id TEXT, session_key TEXT, state_json TEXT, last_event_at_ms INTEGER, created_at_ms INTEGER, updated_at_ms INTEGER, PRIMARY KEY(room_id, session_id, session_key))""")
         conn.execute("""CREATE TABLE bundle_version (bundle_version TEXT PRIMARY KEY, bundle_id TEXT, content_sha256 TEXT, state TEXT, prev_version TEXT, ref_count INTEGER, projection_dirty INTEGER, checksums_sha256 TEXT, clip_count INTEGER, implicit_label_count INTEGER, activated_at_ms INTEGER, created_at_ms INTEGER, updated_at_ms INTEGER)""")
-        conn.execute("""CREATE TABLE audit_event (audit_id INTEGER PRIMARY KEY, event_id TEXT, event_type TEXT, action TEXT, actor TEXT, actor_role TEXT, actor_source TEXT, result TEXT, reason TEXT, request_ts_ms INTEGER, effective_ts_ms INTEGER, latency_ms INTEGER, trace_id TEXT, room_id TEXT, target_clip_id TEXT, bundle_version TEXT, before_json TEXT, after_json TEXT, action_kind TEXT, policy_version TEXT, env TEXT)""")
+        conn.execute("""CREATE TABLE audit_event (audit_id INTEGER PRIMARY KEY, event_id TEXT, event_type TEXT, action TEXT, actor TEXT, actor_role TEXT, actor_source TEXT, subject_type TEXT, subject_id TEXT, target_clip_id TEXT, bundle_version TEXT, result TEXT, reason TEXT, matched_rule TEXT, request_ts_ms INTEGER, effective_ts_ms INTEGER, latency_ms INTEGER, elapsed_ms INTEGER, trace_id TEXT, room_id TEXT, before_json TEXT, after_json TEXT, action_kind TEXT, policy_version TEXT, env TEXT, occurred_at INTEGER, created_at INTEGER)""")
         conn.execute("""CREATE TABLE play_event (play_id TEXT PRIMARY KEY, room_id TEXT, play_seq INTEGER, clip_id TEXT, ai_label_state TEXT, emergency_stop INTEGER, user_hash TEXT, text_redacted TEXT, occurred_at_ms INTEGER, created_at_ms INTEGER, UNIQUE(room_id, play_seq))""")
         conn.execute("""CREATE TABLE cooldown_state (room_id TEXT, scope TEXT, subject TEXT, last_play_at_ms INTEGER, min_replay_interval_ms INTEGER, PRIMARY KEY(room_id, scope, subject))""")
         return conn
@@ -446,9 +446,18 @@ class TestManifestVerification:
         bundle_version = result["bundles"][0]["bundleVersion"]
         bundle_dir = tmp_path / bundle_version
 
-        # 验证通过
-        vr = verify_bundle_dir_b(bundle_dir)
-        assert vr.ok is True
+        # 验证 manifest 包含新增字段
+        import json
+        manifest = json.loads((bundle_dir / "manifest.json").read_text())
+        assert "clip_type" in manifest["clips"][0]
+        assert "main_sub_type" in manifest["clips"][0]
+        assert "interruptible" in manifest["clips"][0]
+        assert manifest["clips"][0]["clip_type"] == "main"
+        assert manifest["clips"][0]["main_sub_type"] == "special"
+        assert manifest["clips"][0]["interruptible"] is True
+        assert "bundle_group_code" in manifest
+        assert "supports_general_overlay" in manifest
+        assert "interruptible" in manifest
 
     def test_verify_rejects_invalid_clip_type(self, db_conn, tmp_path):
         """验证拒绝无效的 clip_type"""

@@ -8,8 +8,9 @@
 import pytest
 from pathlib import Path
 from src.broadcast_director.selector import (
-    pick_composed_with_reason, load_indexes, _build_bundle_indexes
+    pick_composed_with_reason, load_indexes
 )
+from src.broadcast_director.api import _build_bundle_indexes
 from src.broadcast_director.bundle_importer import verify_bundle_dir_b
 
 BUNDLES_DIR = Path("/Users/marvin/Documents/liveHub/bundles")
@@ -22,10 +23,10 @@ class TestSchedulingIsolation:
     def bundle_indexes(self):
         """加载所有 bundle 的独立索引"""
         taxonomy = None
+        # 使用实际存在的 bundle versions
         versions = [
-            "v-talent-_-20261206000810",
-            "v-talent-group_1796486576043_e5agwr-20261206000810",
-            "v-talentda-aab9cdd5684e",
+            "v-talent-qiansi_xi-20261206093940",  # 有 4 个 feature intent main.special clips
+            "v-general-general-20261206110403",    # general bundle，无 intent 匹配
         ]
         return _build_bundle_indexes(BUNDLES_DIR, versions, taxonomy)
 
@@ -35,17 +36,16 @@ class TestSchedulingIsolation:
         cooldown = {}
         recent = []
 
-        # 当前 bundle = v-talent-group_... (有 4 个 dance special)
-        current_version = "v-talent-group_1796486576043_e5agwr-20261206000810"
+        # 当前 bundle = v-talent-qiansi_xi (有 4 个 feature intent main.special clips)
+        current_version = "v-talent-qiansi_xi-20261206093940"
         indexes = bundle_indexes[current_version]
 
         picks, reason = pick_composed_with_reason(evt, indexes, cooldown, recent)
 
         assert len(picks) > 0
         for clip_id in picks:
-            assert clip_id.startswith("talent-group_1796486576043_e5agwr")
-            assert "talent-music-" not in clip_id
-            assert "clip-0000000" not in clip_id
+            assert clip_id.startswith("talent-牵丝戏")
+            assert "general-general" not in clip_id
 
     def test_no_cross_bundle_mixing_when_switching(self, bundle_indexes):
         """显式切换 bundle 时，新 bundle 独立调度"""
@@ -53,24 +53,28 @@ class TestSchedulingIsolation:
         cooldown = {}
         recent = []
 
+        # Bundle A: talent bundle 有 feature intent clips
         picks_a, _ = pick_composed_with_reason(
-            evt, bundle_indexes["v-talent-group_1796486576043_e5agwr-20261206000810"],
+            evt, bundle_indexes["v-talent-qiansi_xi-20261206093940"],
             cooldown, recent
         )
 
+        # Bundle B: general bundle 无 feature intent clips (intent 为空)
         picks_b, reason = pick_composed_with_reason(
-            evt, bundle_indexes["v-talent-_-20261206000810"],
+            evt, bundle_indexes["v-general-general-20261206110403"],
             cooldown, recent
         )
 
-        # bundle B 只有 music (audio)，intent=feature 无匹配
-        assert picks_b == [] or reason == "product_scope_no_available_clips"
+        # bundle A 应该有匹配的 clips
+        assert len(picks_a) > 0
+        # bundle B 无 feature intent 匹配，应该返回空或无可用 clips 原因
+        assert picks_b == [] or reason == "intent_no_matching_clips"
 
     def test_bundle_group_isolation_in_manifest(self):
         """manifest 中的 bundle_group 字段正确隔离"""
         import json
-        for version in ["v-talent-_-20261206000810",
-                        "v-talent-group_1796486576043_e5agwr-20261206000810"]:
+        for version in ["v-talent-qiansi_xi-20261206093940",
+                        "v-general-general-20261206110403"]:
             manifest_path = BUNDLES_DIR / version / "manifest.json"
             manifest = json.loads(manifest_path.read_text())
 

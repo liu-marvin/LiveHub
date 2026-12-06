@@ -61,7 +61,7 @@ export function App() {
         {view === 'alerts' ? <AuditPage kind="alerts" /> : null}
         {view === 'metrics' ? <AuditPage kind="metrics" /> : null}
         {view === 'dyhub' ? <DyhubPage /> : null}
-        {view === 'material' ? <MaterialImport /> : null}
+        {view === 'material' ? <MaterialImport onAssetsChanged={() => setAssetsVersion((v) => v + 1)} /> : null}
       </main>
     </div>
   );

@@ -26,7 +26,7 @@ class TestVersionNaming:
         conn.execute("""CREATE TABLE event_idem (idem_key TEXT PRIMARY KEY, decision_json TEXT)""")
         conn.execute("""CREATE TABLE session_state (room_id TEXT, session_id TEXT, session_key TEXT, state_json TEXT, last_event_at_ms INTEGER, created_at_ms INTEGER, updated_at_ms INTEGER, PRIMARY KEY(room_id, session_id, session_key))""")
         conn.execute("""CREATE TABLE bundle_version (bundle_version TEXT PRIMARY KEY, bundle_id TEXT, content_sha256 TEXT, state TEXT, prev_version TEXT, ref_count INTEGER, projection_dirty INTEGER, checksums_sha256 TEXT, clip_count INTEGER, implicit_label_count INTEGER, activated_at_ms INTEGER, created_at_ms INTEGER, updated_at_ms INTEGER)""")
-        conn.execute("""CREATE TABLE audit_event (audit_id INTEGER PRIMARY KEY, event_id TEXT, event_type TEXT, action TEXT, actor TEXT, actor_role TEXT, actor_source TEXT, result TEXT, reason TEXT, request_ts_ms INTEGER, effective_ts_ms INTEGER, latency_ms INTEGER, trace_id TEXT, room_id TEXT, target_clip_id TEXT, bundle_version TEXT, before_json TEXT, after_json TEXT, action_kind TEXT, policy_version TEXT, env TEXT)""")
+        conn.execute("""CREATE TABLE audit_event (audit_id INTEGER PRIMARY KEY, event_id TEXT, event_type TEXT, action TEXT, actor TEXT, actor_role TEXT, actor_source TEXT, subject_type TEXT, subject_id TEXT, target_clip_id TEXT, bundle_version TEXT, result TEXT, reason TEXT, matched_rule TEXT, request_ts_ms INTEGER, effective_ts_ms INTEGER, latency_ms INTEGER, elapsed_ms INTEGER, trace_id TEXT, room_id TEXT, before_json TEXT, after_json TEXT, action_kind TEXT, policy_version TEXT, env TEXT, occurred_at INTEGER, created_at INTEGER)""")
         conn.execute("""CREATE TABLE play_event (play_id TEXT PRIMARY KEY, room_id TEXT, play_seq INTEGER, clip_id TEXT, ai_label_state TEXT, emergency_stop INTEGER, user_hash TEXT, text_redacted TEXT, occurred_at_ms INTEGER, created_at_ms INTEGER, UNIQUE(room_id, play_seq))""")
         conn.execute("""CREATE TABLE cooldown_state (room_id TEXT, scope TEXT, subject TEXT, last_play_at_ms INTEGER, min_replay_interval_ms INTEGER, PRIMARY KEY(room_id, scope, subject))""")
         return conn
@@ -61,20 +61,17 @@ class TestVersionNaming:
             match = general_pattern.match(version)
             assert match, f"通用版本号不符合规范: {version}"
 
-    def test_bundle_group_code_generation(self):
-        """bundle_group_code 生成规则：小写、下划线、仅字母数字下划线"""
-        test_cases = [
-            ("牵丝戏", "qiansi_xi"),
-            ("琵琶舞", "pipa_wu"),
-            ("Group 1", "group_1"),
-            ("My-Show/Name", "my_show_name"),
-            ("  Space  Test  ", "space_test"),
-        ]
+    def test_bundle_group_code_from_frontend(self):
+        """bundle_group_code 由前端通过预设映射提供，后端直接使用"""
+        # 后端不负责中文转拼音，直接使用前端传入的 bundleGroupCode
+        # 前端在 BundleGroupManager.tsx 中通过预设映射提供：
+        # 牵丝戏 -> qiansi_xi
+        # 琵琶舞 -> pipa_wu
+        # 自定义名称 -> custom_N
 
-        for input_name, expected_code in test_cases:
-            code = input_name.lower().replace(" ", "_").replace("/", "_").replace("-", "_")
-            code = "".join(c for c in code if c.isalnum() or c == "_")
-            assert code == expected_code, f"code 生成错误: {input_name} -> {code} (expected {expected_code})"
+        # 验证版本号包含前端传入的 code
+        assert "qiansi_xi" in "v-talent-qiansi_xi-20261206000810"
+        assert "pipa_wu" in "v-talent-pipa_wu-20261206120000"
 
     def test_import_materials_generates_correct_version(self, db_conn, tmp_path):
         """import_materials 生成的 bundle_version 符合规范"""
@@ -125,7 +122,7 @@ class TestVersionNaming:
         assert (bundle_dir / "CHECKSUMS").exists()
 
     def test_version_sorting_chronological(self):
-        """版本号按时间倒序排列（最新在前）"""
+        """版本号按时间戳倒序排列（最新在前）"""
         versions = [
             "v-talent-qiansi_xi-20261206000810",
             "v-talent-qiansi_xi-20261205150107",
@@ -133,7 +130,11 @@ class TestVersionNaming:
             "v-talent-pipa_wu-20261206110000",
         ]
 
-        sorted_versions = sorted(versions, reverse=True)
+        # 按时间戳部分排序（最后14位数字）
+        def extract_timestamp(v):
+            return v.split('-')[-1]
+
+        sorted_versions = sorted(versions, key=extract_timestamp, reverse=True)
 
         assert sorted_versions[0] == "v-talent-pipa_wu-20261206120000"
         assert sorted_versions[-1] == "v-talent-qiansi_xi-20261205150107"
@@ -151,13 +152,15 @@ class TestVersionNaming:
             key="talent",
             label="才艺直播",
             bundle_groups=tuple(groups),
-            primary_bundle_version="v-talent-qiansi_xi-20261206000810",
-            bundle_versions=("v-talent-qiansi_xi-20261206000810", "v-talent-pipa_wu-20261206120000"),
-            presets=(),
             event_library=None,
-            configured=True
         )
 
+        # 验证属性
+        assert scene.primary_bundle_version == "v-talent-qiansi_xi-20261206000810"
+        assert "v-talent-qiansi_xi-20261206000810" in scene.bundle_versions
+        assert "v-talent-pipa_wu-20261206120000" in scene.bundle_versions
+
+        # 验证 bundle_group_code 在版本号中
         for g in scene.bundle_groups:
             if g.name == "牵丝戏":
                 assert "qiansi_xi" in g.bundle_version

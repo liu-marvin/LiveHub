@@ -26,7 +26,7 @@ from .envelope import envelope_ok, envelope_payload
 _ROOT = Path(__file__).resolve().parents[2]
 _PREVIEW_PATH = "/api/preview"
 _LIST_SUFFIXES = frozenset({"", "clips", "index"})
-_CLIP_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,128}$")
+_CLIP_ID_RE = re.compile(r"^[一-鿿A-Za-z0-9_.\-]{1,128}$")
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _ALLOWED_SUFFIXES = frozenset({".mp4", ".m4v", ".webm"})
 _CHUNK = 64 * 1024
@@ -156,7 +156,7 @@ def _resolve_media(bundle_dir: Path, clip: dict) -> Path | None:
     return None
 
 
-def _clip_entry(bundle_dir: Path, clip: dict) -> dict:
+def _clip_entry(bundle_dir: Path, clip: dict, bundle_version: str = "") -> dict:
     cid = str(clip.get("clip_id") or "").strip()
     media = _resolve_media(bundle_dir, clip)
     semantic = clip.get("semantic") if isinstance(clip.get("semantic"), dict) else {}
@@ -176,6 +176,7 @@ def _clip_entry(bundle_dir: Path, clip: dict) -> dict:
             media_ref = name if "/" in name else f"clips/{name}"
     return {
         "clip_id": cid,
+        "bundle_version": bundle_version,
         "url": f"{_PREVIEW_PATH}/{cid}" if _CLIP_ID_RE.fullmatch(cid) else None,
         "media": media_ref,
         "bytes": media.stat().st_size if media else 0,
@@ -282,7 +283,7 @@ def _list_response(policy: dict | None, trace_id: str) -> Response:
     entries: list[dict] = []
     for _bundle_version, bundle_dir, clips in bundles:
         for clip in clips:
-            entries.append(_clip_entry(bundle_dir, clip))
+            entries.append(_clip_entry(bundle_dir, clip, _bundle_version))
     entries = [e for e in entries if e["clip_id"] and _CLIP_ID_RE.fullmatch(e["clip_id"])]
     return JSONResponse(content=envelope_ok({
         "bundle_version": version,

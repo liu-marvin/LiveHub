@@ -958,6 +958,12 @@ def create_app(state: BState | None = None) -> FastAPI:
                         {"name": g.name, "bundle_version": g.bundle_version}
                         for g in matched.bundle_groups if g.bundle_version
                     ]
+
+                    def _on_bundle_activated(version: str) -> None:
+                        """Bundle 激活回调：更新当前 bundle version"""
+                        state.current_bundle_version = version
+                        log.info(f"SceneController: bundle activated -> {version}, updated current_bundle_version")
+
                     state.scene_controller = SceneController(
                         scene_key=state.scene,
                         bundles_dir=state.bundles_dir,
@@ -966,6 +972,7 @@ def create_app(state: BState | None = None) -> FastAPI:
                         on_play_clip=_on_play_clip_callback,
                         on_music_end=_on_music_end_callback,
                         on_scene_switch=_on_scene_switch_callback,
+                        on_bundle_activated=_on_bundle_activated,
                     )
                     # 进入初始 bundle
                     state.scene_controller.enter_initial_bundle()
@@ -1088,18 +1095,14 @@ def create_app(state: BState | None = None) -> FastAPI:
         log.info(f"Scene switch complete from {from_version}")
 
     def _on_cold_scene_switch(next_version: str) -> bool:
-        """冷场切换回调：执行 bundle 切换"""
+        """冷场切换回调：执行 bundle 切换（播放 ending → 激活新 bundle）"""
         s = app.state.state
         if not s.scene_controller:
             return False
 
-        # 请求当前 bundle 退出（播放 ending）
-        current_machine = s.scene_controller.get_current_machine()
-        if current_machine:
-            current_machine.request_switch()
-
-        # 切换到新 bundle（SceneController 内部会在 ending 完成后激活新 bundle）
-        return s.scene_controller.switch_to_bundle(next_version)
+        # 由 SceneController 处理完整的切换流程：ending → 激活新 bundle
+        # skip_ending=False 表示需要播放 ending clip 进行平滑过渡
+        return s.scene_controller.switch_to_bundle(next_version, skip_ending=False)
 
     app = FastAPI(title="broadcast-director B / V2.0", version="2.0.0",
                   lifespan=lifespan)
@@ -1168,6 +1171,12 @@ def create_app(state: BState | None = None) -> FastAPI:
             "SELECT COUNT(*) AS n FROM audit_event WHERE latency_ms IS NOT NULL",
         ).fetchone()["n"])
         snapshot = server_snapshot()
+
+        # 获取 bundle 状态信息
+        bundle_state_info = {}
+        if s.scene_controller:
+            bundle_state_info = s.scene_controller.get_bundle_state_info()
+
         data = {
             "env": snapshot["env"],
             "provider_mode": snapshot["provider_mode"],
@@ -1175,6 +1184,7 @@ def create_app(state: BState | None = None) -> FastAPI:
             "compliance_state": s.gate.state,
             "schema_version": s.schema_version,
             "active_bundle": (s.active or {}).get("bundle_version"),
+            "bundle_state": bundle_state_info,  # Bundle 状态机信息
             "broadcast_events": _n("SELECT COUNT(*) AS n FROM broadcast_event"),
             "play_events": _n("SELECT COUNT(*) AS n FROM play_event"),
             "audit_events": _n("SELECT COUNT(*) AS n FROM audit_event"),
@@ -1390,51 +1400,24 @@ def create_app(state: BState | None = None) -> FastAPI:
                 # Layer 1: 有 main.general 且当前 clip 可打断时，会在下方逻辑中处理
                 pass
 
-            # 1) 先为该事件选择 bundle_group（bundle_version）
-            # 策略：优先保持当前 bundle；若当前 bundle 无匹配 clip，则按 intent 查找有匹配的 bundle
+            # 调度隔离：严格使用当前激活的 bundle，不跨 bundle 混排
+            # Bundle 切换仅由状态机内部触发（冷场/显式场景切换），不在事件调度中自动切换
             bundle_indexes = s.bundle_indexes or {}
             if not bundle_indexes:
                 # 兼容旧数据：回退到 merged indexes
                 bundle_indexes = {"merged": s.indexes} if s.indexes else {}
 
             current_version = s.current_bundle_version
-            intent = _event_value(evt, "intent")
-            product_id = str(_event_value(evt, "product_id") or "").strip()
-
-            # 找到有匹配 clip 的 bundle（按 intent 和 product_id）
-            def bundle_has_match(version: str, idx: dict) -> bool:
-                by_intent = idx.get("by_intent") or {}
-                if intent and intent in by_intent:
-                    clips = by_intent[intent]
-                    if product_id:
-                        by_product = idx.get("by_product") or {}
-                        scope = {str(c) for c in by_product.get(product_id, [])}
-                        scope.update(str(c) for c in by_product.get("__common__", []))
-                        clips = [c for c in clips if c in scope]
-                    if clips:
-                        return True
-                return False
-
-            # 选择 bundle：优先当前，其次第一个有 intent 匹配的。
-            # 都没有 intent 匹配时仍回落到当前 bundle（没有则取第一个），
-            # 否则会选到空索引，事件永远 unmatched。
+            # 始终使用当前 bundle 的索引，不自动切换 bundle
             selected_version = current_version
             if selected_version not in bundle_indexes:
+                # 当前 bundle 不在索引中（如刚启动），使用第一个可用的 bundle
                 selected_version = next(iter(bundle_indexes), None)
-            if not bundle_has_match(selected_version, bundle_indexes.get(selected_version, {})):
-                for v, idx in bundle_indexes.items():
-                    if bundle_has_match(v, idx):
-                        selected_version = v
-                        break
+                if selected_version:
+                    s.current_bundle_version = selected_version
+                    if s.scene_controller:
+                        s.scene_controller.switch_to_bundle(selected_version)
 
-            # 更新当前 bundle_version
-            if selected_version != current_version:
-                s.current_bundle_version = selected_version
-                # 同步 SceneController
-                if s.scene_controller:
-                    s.scene_controller.switch_to_bundle(selected_version)
-
-            # 2) 用选中的 bundle 的索引进行选片
             selected_indexes = bundle_indexes.get(selected_version, {})
 
             # 三层兜底策略判断
@@ -2193,6 +2176,32 @@ def create_app(state: BState | None = None) -> FastAPI:
         if target_version in bundle_indexes:
             s.indexes = bundle_indexes[target_version]
         s.scene = scene.key
+
+        # 重新初始化 SceneController 以适配新场景的 bundle groups
+        if s.current_bundle_version:
+            bundle_groups = [
+                {"name": g.name, "bundle_version": g.bundle_version}
+                for g in scene.bundle_groups if g.bundle_version
+            ]
+
+            def _on_bundle_activated(version: str) -> None:
+                """Bundle 激活回调：更新当前 bundle version"""
+                state.current_bundle_version = version
+                log.info(f"SceneController: bundle activated -> {version}, updated current_bundle_version")
+
+            state.scene_controller = SceneController(
+                scene_key=state.scene,
+                bundles_dir=state.bundles_dir,
+                bundle_groups=bundle_groups,
+                active_getter=lambda: state.active,
+                on_play_clip=_on_play_clip_callback,
+                on_music_end=_on_music_end_callback,
+                on_scene_switch=_on_scene_switch_callback,
+                on_bundle_activated=_on_bundle_activated,
+            )
+            # 直接激活目标 bundle（场景切换不需要播放 ending 过渡）
+            state.scene_controller.switch_to_bundle(target_version, skip_ending=True)
+
         request.app.state.ws_hub.publish(
             "status", {"scene": scene.key, "bundle_versions": available, "current_bundle_version": target_version})
         result = _scene_result(scene, available)

@@ -116,6 +116,23 @@ def pick_composed_with_reason(evt: Any, indexes: dict, cooldown: Any,
     preferred = set(indexes.get("by_intent", {}).get(intent, [])) if intent else set()
     trigger_preferred = _trigger_preferred(indexes, evt)
 
+    # 先检查是否有任何 role 池包含匹配 intent 的片段
+    # 如果完全没有匹配 intent 的片段，直接返回空（不抛出错误）
+    any_intent_match = False
+    for role in ROLE_ORDER:
+        pool = [str(c) for c in (by_role.get(role) or [])]
+        candidates = [c for c in pool
+                      if (scope is None or c in scope)
+                      and c not in banned and not _cooling(c, cooldown, now_ms)]
+        intent_matched = ([c for c in candidates if c in trigger_preferred]
+                          + [c for c in candidates if c in preferred and c not in trigger_preferred])
+        if intent_matched:
+            any_intent_match = True
+            break
+
+    if not any_intent_match:
+        return [], "intent_no_matching_clips"
+
     picked: list[str] = []
     for role in ROLE_ORDER:
         pool = [str(c) for c in (by_role.get(role) or [])]
@@ -126,10 +143,13 @@ def pick_composed_with_reason(evt: Any, indexes: dict, cooldown: Any,
                       and c not in banned and not _cooling(c, cooldown, now_ms)]
         if not candidates:
             continue
-        ordered = ([c for c in candidates if c in trigger_preferred]
-                   + [c for c in candidates if c in preferred and c not in trigger_preferred]
-                   + [c for c in candidates if c not in preferred and c not in trigger_preferred])
-        chosen = ordered[0]
+        # 仅从匹配 intent 的候选中选择（trigger_preferred > preferred）
+        # 如果该 role 池中无匹配 intent 的片段，跳过该 role（不回退到非匹配片段）
+        intent_matched = ([c for c in candidates if c in trigger_preferred]
+                          + [c for c in candidates if c in preferred and c not in trigger_preferred])
+        if not intent_matched:
+            continue  # 该 role 无匹配 intent 的片段，跳过
+        chosen = intent_matched[0]
         picked.append(chosen)
         banned.add(chosen)
     if not picked:

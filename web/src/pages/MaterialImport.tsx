@@ -26,7 +26,7 @@ interface ImportResult {
   clips?: Array<{ clipId: string; clipCategory?: string; action?: string; fileName: string }>;
 }
 
-export function MaterialImport() {
+export function MaterialImport({ onAssetsChanged }: { onAssetsChanged?: () => void }) {
   const [scenes, setScenes] = useState<SceneImportConfig[]>([]);
   const [selectedScene, setSelectedScene] = useState<SceneImportConfig | null>(null);
   const [files, setFiles] = useState<MaterialFile[]>([]);
@@ -252,6 +252,8 @@ export function MaterialImport() {
           message: `成功导入 ${totalClips} 个素材，生成 ${response.importedBundleCount} 个 Bundle`,
           clips: allClips,
         });
+        // 通知父组件资源已变更，触发 ConsoleB 刷新场景目录
+        onAssetsChanged?.();
         // 重置表单
         setFiles([]);
         setBatchMetadata({});

@@ -63,11 +63,23 @@ export interface ProductInfo {
   name: string;
 }
 
+export interface BundleStateInfo {
+  bundle_version: string | null;
+  bundle_group: string | null;
+  bundle_group_code: string | null;
+  phase: string; // 'idle' | 'entering' | 'main' | 'exiting' | 'transitioning'
+  current_clip_id: string | null;
+  music_clip_id: string | null;
+  has_main_general: boolean;
+  is_interruptible: boolean;
+}
+
 export interface StatusB {
   env: string;
   provider_mode: string;
   compliance_state: string;
   active_bundle: string | null;
+  bundle_state: BundleStateInfo;
   broadcast_events: number;
   play_events: number;
   audit_events: number;
@@ -172,6 +184,7 @@ export interface AlertRow {
 
 export interface PreviewClip {
   clip_id: string;
+  bundle_version?: string;
   semantic?: {
     intent?: string;
     role?: string;

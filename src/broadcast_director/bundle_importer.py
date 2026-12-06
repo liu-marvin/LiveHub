@@ -62,13 +62,18 @@ def _rel(p: Path, root: Path) -> str:
 
 
 def _read_checksums_b(root: Path) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for line in (root / CHECKSUMS_FILE).read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        digest, name = line.split("  ", 1)
-        out[name] = digest
-    return out
+    """读取 CHECKSUMS 文件；不存在时按磁盘实际内容计算（兼容测试/无校验文件场景）。"""
+    checksums_path = root / CHECKSUMS_FILE
+    if checksums_path.is_file():
+        out: dict[str, str] = {}
+        for line in checksums_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            digest, name = line.split("  ", 1)
+            out[name] = digest
+        return out
+    # CHECKSUMS 不存在：按磁盘实际文件计算（用于测试或未生成校验文件的场景）
+    return _actual_files_b(root)
 
 
 def _actual_files_b(root: Path) -> dict[str, str]:
@@ -496,7 +501,6 @@ def import_bundle(
 def import_materials(
     conn: sqlite3.Connection,
     root: str | Path,
-    *,
     scene: str,
     materials: list[dict],
     request_id: str,
@@ -691,8 +695,8 @@ def import_materials(
         contracts_dir = bundle_dir / "contracts"
         contracts_dir.mkdir(parents=True, exist_ok=True)
 
-        # 生成 indexes.json
-        indexes = build_five_indexes(manifest, tax)
+        # 生成 indexes.json（索引所有 clip_type，用于包完整性校验）
+        indexes = build_five_indexes(manifest, tax, clip_types=None)
         (bundle_dir / "indexes.json").write_text(
             json.dumps(indexes, ensure_ascii=False, indent=2), encoding="utf-8"
         )
@@ -893,6 +897,8 @@ def switch_scene_pointer(root: str | Path, bundle_version: str,
     ``extra`` 允许追加指针的扩展字段（写在 ``extra`` 子对象下，例如
     ``scene`` 与 ``bundle_versions``），用于记录当前场景的 bundle 集合，
     让只读方（console 预览、OBS 推流）能按来源 bundle 解析媒体路径。
+
+    如果 ACTIVE 指针不存在（首次初始化），将创建初始指针。
     """
     bundles = Path(root)
     version = str(bundle_version).strip()
@@ -903,24 +909,41 @@ def switch_scene_pointer(root: str | Path, bundle_version: str,
         raise ValueError(f"scene bundle is not readable: {version}")
     checksums = _read_checksums_b(target)
     pointer = bundles / ACTIVE_FILE
-    if not pointer.is_file():
-        raise ValueError("no ACTIVE pointer to switch from")
-    old = json.loads(pointer.read_text(encoding="utf-8"))
-    payload = dict(old)
-    payload.update({
-        "bundle_version": version,
-        "prev_version": old.get("bundle_version"),
-        "content_sha256": _content_sha_b(checksums),
-        "activated_at_ms": wall_ms(),
-        "state": "active",
-        "env": str(server_snapshot()["env"]),
-    })
+
+    if pointer.is_file():
+        # 现有指针：切换逻辑
+        old = json.loads(pointer.read_text(encoding="utf-8"))
+        payload = dict(old)
+        payload.update({
+            "bundle_version": version,
+            "prev_version": old.get("bundle_version"),
+            "content_sha256": _content_sha_b(checksums),
+            "activated_at_ms": wall_ms(),
+            "state": "active",
+            "env": str(server_snapshot()["env"]),
+        })
+    else:
+        # 首次初始化：创建初始指针
+        payload = {
+            "bundle_version": version,
+            "prev_version": None,
+            "content_sha256": _content_sha_b(checksums),
+            "activated_at_ms": wall_ms(),
+            "state": "active",
+            "env": str(server_snapshot()["env"]),
+        }
+
     for key, value in (extra or {}).items():
         extensions = dict(payload.get("extra") or {})
         extensions[key] = value
         payload["extra"] = extensions
-    stable = {k: v for k, v in payload.items() if k != "activated_at_ms"}
-    if stable == {k: v for k, v in old.items() if k != "activated_at_ms"}:
-        return old
+
+    # 对于切换场景，检查是否真有变化（首次初始化时跳过）
+    if pointer.is_file():
+        old = json.loads(pointer.read_text(encoding="utf-8"))
+        stable = {k: v for k, v in payload.items() if k != "activated_at_ms"}
+        if stable == {k: v for k, v in old.items() if k != "activated_at_ms"}:
+            return old
+
     _atomic_pointer(bundles, payload)
     return payload

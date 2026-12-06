@@ -152,20 +152,90 @@ class BundleStateMachine:
         intent: str,
         trigger_phrase: str = "",
         product_id: str = "",
-    ) -> Optional[str]:
-        """MAIN 阶段事件处理：返回要播放的 clip_id 或 None
+        selector_indexes: dict | None = None,
+        cooldown: dict | None = None,
+        recent: list | None = None,
+    ) -> dict:
+        """MAIN 阶段事件处理：三层兜底策略返回 clip 选择结果
 
-        这里只负责选择 clip，实际播放由调度层处理。
-        返回选中的 clip_id，供上层调用 switch_clip。
+        Returns:
+            dict with keys:
+                - "layer": 1, 2, or 3 (three-layer fallback)
+                - "picks": list of clip_ids to play
+                - "reason": string description
+                - "duck_music": bool (whether to duck background music)
+                - "general_audio_triggered": bool (whether general audio was triggered)
         """
         if self.context.phase != BundlePhase.MAIN:
             log.debug(f"Bundle {self.bundle_version} not in MAIN phase: {self.context.phase}")
-            return None
+            return {"layer": 0, "picks": [], "reason": "not_in_main_phase", "duck_music": False, "general_audio_triggered": False}
 
-        # 这里集成三层兜底的 clip 选择逻辑
-        # 实际选择由 selector.pick_composed_with_reason 完成
-        # 这里只返回选中的 clip_id 类型标识
-        return None  # 由上层 decide() 处理
+        # 导入 selector 以避免循环导入
+        from . import selector
+        from shared_core.dispatch_index import IndexError_
+
+        # 判断三层兜底层级
+        # Layer 1: 当前 clip 可打断 + 有 main.general
+        # Layer 2: 当前 clip 不可打断 / 无 main.general
+        # Layer 3: 当前 clip 自然结束（current_clip_id 为空）
+
+        current_clip_playing = self.context.current_clip_id
+        has_main_general = self.has_main_general()
+        is_interruptible = self.is_bundle_interruptible()
+        current_clip_recent = bool(current_clip_playing and recent and current_clip_playing in recent)
+
+        # 只有特定 intent 触发三层兜底
+        general_audio_intents = {"gift_thanks", "follow_thanks", "user_enter", "user_like", "user_gift", "user_share", "user_follow"}
+
+        if intent not in general_audio_intents:
+            # 非 General Audio 触发事件：正常选择 main.special + main.general
+            evt = {"intent": intent, "trigger_phrase": trigger_phrase, "product_id": product_id}
+            try:
+                picks, reason = selector.pick_composed_with_reason(
+                    evt, selector_indexes, cooldown or {}, recent or [])
+                return {"layer": 1, "picks": picks, "reason": reason or "normal_selection", "duck_music": False, "general_audio_triggered": False}
+            except IndexError_ as e:
+                return {"layer": 1, "picks": [], "reason": str(e), "duck_music": False, "general_audio_triggered": False}
+
+        # General Audio 触发事件：应用三层兜底
+        if current_clip_recent:
+            # 当前有 clip 正在播放
+            if is_interruptible and has_main_general:
+                # Layer 1: 当前 clip 可打断 + 有 main.general
+                # 优先选择 main.general (ack role) clips
+                evt = {"intent": intent, "trigger_phrase": trigger_phrase, "product_id": product_id}
+                try:
+                    picks, reason = selector.pick_composed_with_reason(
+                        evt, selector_indexes, cooldown or {}, recent or [])
+                    main_general_clips = self.get_main_general_clips()
+                    if main_general_clips:
+                        general_picks = [c for c in picks if c in main_general_clips]
+                        other_picks = [c for c in picks if c not in main_general_clips]
+                        picks = general_picks + other_picks
+                    return {"layer": 1, "picks": picks, "reason": reason or "layer1_interruptible_general", "duck_music": True, "general_audio_triggered": True}
+                except IndexError_ as e:
+                    return {"layer": 1, "picks": [], "reason": str(e), "duck_music": True, "general_audio_triggered": True}
+            else:
+                # Layer 2: 当前 clip 不可打断 / 无 main.general
+                # 不切视频，仅播放 General Audio（由 GeneralAudioManager 处理）
+                return {"layer": 2, "picks": [], "reason": "layer2_non_interruptible_or_no_general", "duck_music": False, "general_audio_triggered": True}
+        else:
+            # Layer 3: 当前 clip 自然结束（current_clip_id 为空或不在 recent 中）
+            # 插入 main.general (若有) + 音乐鸭降 + General Audio
+            evt = {"intent": intent, "trigger_phrase": trigger_phrase, "product_id": product_id}
+            try:
+                picks, reason = selector.pick_composed_with_reason(
+                    evt, selector_indexes, cooldown or {}, recent or [])
+                main_general_clips = self.get_main_general_clips()
+                if main_general_clips:
+                    general_picks = [c for c in picks if c in main_general_clips]
+                    other_picks = [c for c in picks if c not in main_general_clips]
+                    picks = general_picks + other_picks
+                    return {"layer": 3, "picks": picks, "reason": reason or "layer3_natural_end", "duck_music": True, "general_audio_triggered": True}
+                else:
+                    return {"layer": 3, "picks": picks, "reason": reason or "layer3_no_general", "duck_music": False, "general_audio_triggered": True}
+            except IndexError_ as e:
+                return {"layer": 3, "picks": [], "reason": str(e), "duck_music": False, "general_audio_triggered": True}
 
     def has_main_general(self) -> bool:
         """当前 bundle 是否有 main.general clip"""
@@ -217,17 +287,18 @@ class BundleStateMachine:
 
     def on_clip_ended(self, clip_id: str) -> None:
         """clip 播放结束回调（由 watch_media 调用）"""
+        # 如果是当前正在播放的 clip 结束，清除 current_clip_id
         if self.context.current_clip_id == clip_id:
             self.context.current_clip_id = None
 
-            # 如果是 ending clip 结束，触发切换完成
-            if clip_id == self.context.ending_clip_id and self._ending_complete_callback:
-                self._ending_complete_callback()
+        # 如果是 ending clip 结束，触发切换完成（无论是否为 current_clip_id）
+        if clip_id == self.context.ending_clip_id and self._ending_complete_callback:
+            self._ending_complete_callback()
 
-            # 如果是 music clip 结束，触发冷场检测
-            if clip_id == self.context.music_clip_id:
-                log.info(f"Bundle {self.bundle_version}: music clip ended, triggering cold scene check")
-                self.on_music_end(self.bundle_version)
+        # 如果是 music clip 结束，触发冷场检测（无论是否为 current_clip_id）
+        if clip_id == self.context.music_clip_id:
+            log.info(f"Bundle {self.bundle_version}: music clip ended, triggering cold scene check")
+            self.on_music_end(self.bundle_version)
 
     def on_music_ended(self) -> None:
         """音乐播完回调：触发冷场检测（由 on_clip_ended 调用）"""
@@ -252,6 +323,7 @@ class SceneController:
         on_play_clip: Callable[[str, dict, str, bool, bool], None],
         on_music_end: Callable[[str], None],
         on_scene_switch: Callable[[str], None],
+        on_bundle_activated: Optional[Callable[[str], None]] = None,
     ):
         self.scene_key = scene_key
         self.bundles_dir = bundles_dir
@@ -260,6 +332,7 @@ class SceneController:
         self.on_play_clip = on_play_clip
         self.on_music_end = on_music_end
         self.on_scene_switch = on_scene_switch
+        self.on_bundle_activated = on_bundle_activated
 
         self.machines: dict[str, BundleStateMachine] = {}
         self.current_machine: Optional[BundleStateMachine] = None
@@ -316,8 +389,13 @@ class SceneController:
                 return version
         return None
 
-    def switch_to_bundle(self, bundle_version: str) -> bool:
-        """切换到指定 bundle"""
+    def switch_to_bundle(self, bundle_version: str, skip_ending: bool = False) -> bool:
+        """切换到指定 bundle
+
+        Args:
+            bundle_version: 目标 bundle 版本
+            skip_ending: 是否跳过 ending clip（用于场景切换等不需要过渡的情况）
+        """
         if bundle_version not in self.machines:
             log.error(f"Bundle {bundle_version} not found in scene {self.scene_key}")
             return False
@@ -327,8 +405,17 @@ class SceneController:
         # 如果有当前 machine，请求退出
         if self.current_machine and self.current_machine != target_machine:
             log.info(f"Scene {self.scene_key}: requesting exit from {self.current_machine.bundle_version}")
-            self.current_machine.on_switch_complete = lambda v: self._activate_new(bundle_version)
-            self.current_machine.request_switch()
+            # 保存原有的 on_switch_complete 回调，并在激活新 bundle 后调用
+            original_on_switch_complete = self.current_machine.on_switch_complete
+            self.current_machine.on_switch_complete = lambda v: (
+                self._activate_new(bundle_version),
+                original_on_switch_complete(v) if original_on_switch_complete else None
+            )
+            if skip_ending:
+                # 跳过 ending clip，直接触发切换完成
+                self.current_machine._on_ending_complete()
+            else:
+                self.current_machine.request_switch()
         else:
             self._activate_new(bundle_version)
 
@@ -343,6 +430,10 @@ class SceneController:
         self.current_machine = self.machines[bundle_version]
         log.info(f"Scene {self.scene_key}: activating bundle {bundle_version}")
         self.current_machine.enter()
+
+        # 通知 bundle 已激活，更新外部状态
+        if self.on_bundle_activated:
+            self.on_bundle_activated(bundle_version)
 
     def handle_event(
         self,
@@ -369,3 +460,29 @@ class SceneController:
 
     def is_current_interruptible(self) -> bool:
         return self.current_machine.is_bundle_interruptible() if self.current_machine else True
+
+    def get_bundle_state_info(self) -> dict:
+        """获取当前 bundle 的状态信息，用于状态显示"""
+        if not self.current_machine:
+            return {
+                "bundle_version": None,
+                "bundle_group": None,
+                "bundle_group_code": None,
+                "phase": "idle",
+                "current_clip_id": None,
+                "music_clip_id": None,
+                "has_main_general": False,
+                "is_interruptible": True,
+            }
+
+        ctx = self.current_machine.get_context()
+        return {
+            "bundle_version": ctx.bundle_version,
+            "bundle_group": ctx.bundle_group,
+            "bundle_group_code": ctx.bundle_group_code,
+            "phase": ctx.phase.value,
+            "current_clip_id": ctx.current_clip_id,
+            "music_clip_id": ctx.music_clip_id,
+            "has_main_general": ctx.main_general_clips and len(ctx.main_general_clips) > 0,
+            "is_interruptible": ctx.interruptible,
+        }

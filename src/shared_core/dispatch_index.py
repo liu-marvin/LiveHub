@@ -16,9 +16,26 @@ class IndexError_(ValueError):
     pass
 
 
-def build_five_indexes(manifest: dict, taxonomy: dict | None = None) -> dict[str, dict]:
-    """返回 5 个主索引 + 兼容索引 + 2 个 SKU 派生索引。缺失 role 绝不会被静默处理。"""
-    clips = manifest.get("clips", [])
+# 哨兵值：区分"未传参"与"显式传 None"
+_CLIP_TYPES_DEFAULT = object()
+
+def build_five_indexes(manifest: dict, taxonomy: dict | None = None,
+                       clip_types: list[str] | None = _CLIP_TYPES_DEFAULT) -> dict[str, dict]:
+    """返回 5 个主索引 + 兼容索引 + 2 个 SKU 派生索引。缺失 role 绝不会被静默处理。
+
+    Args:
+        clip_types: 可选，仅索引指定 clip_type 的 clips。
+                   - 未传参（默认）：仅索引 "main" 类型（用于调度）
+                   - 传入列表：仅索引列表中的类型
+                   - 显式传 None：索引所有类型（兼容旧行为，用于包完整性校验）
+    """
+    if clip_types is _CLIP_TYPES_DEFAULT:
+        clip_types = ["main"]  # 默认仅 main 类型用于调度
+    # clip_types is None 表示索引所有类型，不做过滤
+    if clip_types is None:
+        clips = list(manifest.get("clips", []))
+    else:
+        clips = [c for c in manifest.get("clips", []) if c.get("clip_type", "main") in clip_types]
     by_intent: dict[str, list] = defaultdict(list)
     by_role: dict[str, list] = defaultdict(list)
     by_topic: dict[str, list] = defaultdict(list)

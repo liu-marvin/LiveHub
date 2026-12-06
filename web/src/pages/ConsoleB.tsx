@@ -459,8 +459,12 @@ export function ConsoleB({
       ]);
       setStatus(nextStatus);
       setStream(nextStream);
+
+      // 当前激活的 bundle version（用于过滤预览 clips）
+      const currentBundleVersion = nextStatus?.bundle_state?.bundle_version ?? nextIndex.bundle_version;
+
       const availableClips = sceneConfiguredRef.current
-        ? nextIndex.clips.filter((clip) => clip.available)
+        ? nextIndex.clips.filter((clip) => clip.available && (!currentBundleVersion || clip.bundle_version === currentBundleVersion))
         : [];
       allClipsRef.current = availableClips;
       const visibleClips = filterBySku(availableClips, skuFilterRef.current);
@@ -1047,6 +1051,26 @@ export function ConsoleB({
         <Card title="播出事件"><Stat label="play_event" value={status?.play_events ?? 0} /></Card>
         <Card title="AI 标识"><Stat label="ai_label" value={status?.env === 'LIVE' ? 'LIVE' : 'always-on'} /></Card>
       </section>
+
+      {status?.bundle_state && (
+        <section className="grid cols-4" style={{ marginBottom: 18 }}>
+          <Card title="Bundle 组">
+            <Stat label="group" value={status.bundle_state.bundle_group ?? '—'} />
+            <Stat label="code" value={status.bundle_state.bundle_group_code ?? '—'} />
+          </Card>
+          <Card title="Bundle 版本">
+            <Stat label="version" value={status.bundle_state.bundle_version ?? '—'} />
+          </Card>
+          <Card title="状态机相位">
+            <Stat label="phase" value={status.bundle_state.phase ?? '—'} />
+            <Stat label="interruptible" value={status.bundle_state.is_interruptible ? '是' : '否'} />
+          </Card>
+          <Card title="当前切片">
+            <Stat label="clip_id" value={status.bundle_state.current_clip_id ?? '—'} />
+            <Stat label="music" value={status.bundle_state.music_clip_id ?? '—'} />
+          </Card>
+        </section>
+      )}
 
       <div className="grid cols-2">
         <div className="grid">
