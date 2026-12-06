@@ -9,12 +9,15 @@ import type {
 import { SceneSelector } from '../components/SceneSelector';
 import { MaterialUploader } from '../components/MaterialUploader';
 import { MetadataForm } from '../components/MetadataForm';
-import { BundleGroupManager } from '../components/BundleGroupManager';
 import { Card, ErrorText } from '../components/ui';
-import { parseTriggerPhrases } from './materialImportConfig';
+import { parseTriggerPhrases, TALENT_BUNDLE_GROUPS } from './materialImportConfig';
 
 /** 向导步骤 */
-type WizardStep = 'scene' | 'files' | 'bundleGroup' | 'metadata' | 'confirm';
+type WizardStep =
+  | 'scene'
+  | 'files'
+  | 'metadata'
+  | 'confirm';
 
 /** 导入结果 */
 interface ImportResult {
@@ -22,19 +25,6 @@ interface ImportResult {
   message: string;
   clips?: Array<{ clipId: string; clipCategory?: string; action?: string; fileName: string }>;
 }
-
-/** Bundle 分组（才艺场景专用） */
-interface BundleGroup {
-  id: string;
-  name: string;
-  description: string;
-  fileIds: string[];  // 属于该分组的文件 ID
-  color: string;      // UI 区分颜色
-}
-
-const BUNDLE_GROUP_COLORS = [
-  '#5eeaD4', '#60a5fa', '#f472b6', '#a78bfa', '#4ade80', '#fb923c',
-];
 
 export function MaterialImport() {
   const [scenes, setScenes] = useState<SceneImportConfig[]>([]);
@@ -46,7 +36,6 @@ export function MaterialImport() {
   const [error, setError] = useState('');
   const [result, setResult] = useState<ImportResult | null>(null);
   const [applyToAll, setApplyToAll] = useState(true);
-  const [bundleGroups, setBundleGroups] = useState<BundleGroup[]>([]);
 
   /** 加载场景配置 */
   useEffect(() => {
@@ -68,8 +57,6 @@ export function MaterialImport() {
     setFiles([]);
     setBatchMetadata({});
     setApplyToAll(true);
-    setBundleGroups([]);
-    // 所有场景先进入文件上传步骤；才艺场景在上传完成后再进入 bundle 分组
     setStep('files');
     setError('');
     setResult(null);
@@ -82,35 +69,7 @@ export function MaterialImport() {
     if (newFiles.length > 0 && Object.keys(batchMetadata).length === 0) {
       setBatchMetadata(newFiles[0].metadata);
     }
-    // 才艺场景：自动根据文件类型创建初始分组（音乐/视频）
-    if (selectedScene?.key === 'talent' && newFiles.length > 0) {
-      setBundleGroups((prev) => {
-        if (prev.length > 0) return prev; // 已有分组不覆盖
-        const musicFiles = newFiles.filter(f => f.type === 'audio');
-        const videoFiles = newFiles.filter(f => f.type === 'video');
-        const groups: BundleGroup[] = [];
-        if (musicFiles.length > 0) {
-          groups.push({
-            id: `music-${Date.now()}`,
-            name: '音乐/伴奏',
-            description: '背景音乐、伴奏文件',
-            fileIds: musicFiles.map(f => f.id),
-            color: BUNDLE_GROUP_COLORS[0],
-          });
-        }
-        if (videoFiles.length > 0) {
-          groups.push({
-            id: `dance-${Date.now()}`,
-            name: '舞蹈/表演',
-            description: '舞蹈视频、才艺表演',
-            fileIds: videoFiles.map(f => f.id),
-            color: BUNDLE_GROUP_COLORS[1],
-          });
-        }
-        return groups;
-      });
-    }
-  }, [batchMetadata, selectedScene]);
+  }, [batchMetadata]);
 
   /** 处理单文件元数据变更 */
   const handleFileMetadataChange = useCallback((fileId: string, metadata: MaterialMetadata) => {
@@ -119,57 +78,90 @@ export function MaterialImport() {
     );
   }, []);
 
+  /** 计算当前应显示/编辑的文件列表（才艺场景仅视频） */
+  const displayFiles = useMemo(() => {
+    if (!selectedScene) return files;
+    if (selectedScene.videoOnlyMetadata) {
+      return files.filter(f => f.type === 'video');
+    }
+    return files;
+  }, [selectedScene, files]);
+
   /** 校验当前步骤是否可继续 */
   const canProceed = useCallback(() => {
     if (!selectedScene) return false;
     switch (step) {
       case 'files':
         return files.length > 0 && files.every((f) => !f.error);
-      case 'bundleGroup':
-        // 才艺场景：每个分组至少要有 1 个文件，且所有文件必须被分配
-        return bundleGroups.length > 0 &&
-          bundleGroups.every(g => g.fileIds.length > 0) &&
-          files.every(f => bundleGroups.some(g => g.fileIds.includes(f.id)));
       case 'metadata': {
-        // 校验必填字段
+        // 列表模式（supportsBatchApply=false）：校验 displayFiles 中每个文件的必填字段
+        // displayFiles 已按场景规则过滤（才艺仅视频、通用素材仅视频等）
+        if (!selectedScene.supportsBatchApply) {
+          return displayFiles.every((file) => {
+            const requiredFields = selectedScene.metadataFields.filter((f) => f.required);
+            // 基础必填字段校验
+            const baseValid = requiredFields.every((field) => {
+              const value = file.metadata[field.key];
+              if (field.type === 'checkbox') return value === true;
+              if (field.type === 'select' || field.type === 'text' || field.type === 'textarea')
+                return value && (Array.isArray(value) ? value.length > 0 : String(value).trim().length > 0);
+              return false;
+            });
+            if (!baseValid) return false;
+            // 条件必填：clip_struct_type 为 main 时，main_sub_type 必填
+            const clipStructType = file.metadata.clip_struct_type;
+            if (clipStructType === 'main') {
+              const mainSubType = file.metadata.main_sub_type;
+              if (!mainSubType || String(mainSubType).trim().length === 0) return false;
+            }
+            return true;
+          });
+        }
+        // 批量模式：校验 batchMetadata 或第一个文件的 metadata
         const metadata = applyToAll ? batchMetadata : files[0]?.metadata;
         const requiredFields = selectedScene.metadataFields.filter((f) => f.required);
-        return requiredFields.every((field) => {
+        const baseValid = requiredFields.every((field) => {
           const value = metadata[field.key];
           if (field.type === 'checkbox') return value === true;
           if (field.type === 'select' || field.type === 'text' || field.type === 'textarea')
             return value && (Array.isArray(value) ? value.length > 0 : String(value).trim().length > 0);
           return false;
         });
+        if (!baseValid) return false;
+        // 条件必填：clip_struct_type 为 main 时，main_sub_type 必填
+        const clipStructType = metadata.clip_struct_type;
+        if (clipStructType === 'main') {
+          const mainSubType = metadata.main_sub_type;
+          if (!mainSubType || String(mainSubType).trim().length === 0) return false;
+        }
+        return true;
       }
       case 'confirm':
         return true;
       default:
         return false;
     }
-  }, [selectedScene, step, files, batchMetadata, applyToAll, bundleGroups]);
+  }, [selectedScene, step, displayFiles, batchMetadata, applyToAll]);
 
   /** 下一步 */
   const goNext = useCallback(() => {
     if (canProceed()) {
       const nextStep: Record<WizardStep, WizardStep> = {
         scene: 'files',
-        files: selectedScene?.key === 'talent' ? 'bundleGroup' : 'metadata',
-        bundleGroup: 'metadata',
+        files: 'metadata',
         metadata: 'confirm',
         confirm: 'confirm',
       };
       setStep(nextStep[step]);
     }
-  }, [canProceed, step, selectedScene]);
+  }, [canProceed, step]);
 
   /** 上一步 */
   const goBack = useCallback(() => {
     const prevStep: Record<WizardStep, WizardStep> = {
       scene: 'scene',
       files: 'scene',
-      bundleGroup: 'files',
-      metadata: selectedScene?.key === 'talent' ? 'bundleGroup' : 'files',
+      metadata: 'files',
       confirm: 'metadata',
     };
     setStep(prevStep[step]);
@@ -184,46 +176,48 @@ export function MaterialImport() {
     setResult(null);
 
     try {
-      // 建立文件 ID 到分组的映射
-      const fileIdToGroup: Record<string, string> = {};
-      bundleGroups.forEach((group) => {
-        group.fileIds.forEach((fileId) => {
-          fileIdToGroup[fileId] = group.id;
-        });
-      });
+      // 确定导入的目标场景和 bundleGroup
+      const isGeneralImport = selectedScene.key === 'general';
+      // 通用素材：使用 API 返回的默认目标场景和固定 bundle group "general"
+      const importScene = isGeneralImport
+        ? (selectedScene as any).defaultTargetScene || selectedScene.key
+        : selectedScene.key;
+      const importBundleGroup = isGeneralImport
+        ? (selectedScene as any).defaultTargetBundleGroup || 'general'
+        : undefined;
+
+      // 自动分组：才艺场景使用预设分组 "牵丝戏" (code: qiansi_xi)
+      // 其他场景不分组，全部归为 default
+      const getAutoGroupInfo = (_file: MaterialFile) => {
+        if (isGeneralImport) {
+          return { bundleGroup: importBundleGroup, bundleGroupCode: 'general', bundleGroupName: 'general' };
+        }
+        if (selectedScene.key === 'talent') {
+          // 使用预设的第一个分组：牵丝戏
+          const preset = TALENT_BUNDLE_GROUPS[0]; // { name: '牵丝戏', code: 'qiansi_xi' }
+          return { bundleGroup: preset.code, bundleGroupCode: preset.code, bundleGroupName: preset.name };
+        }
+        return { bundleGroup: 'default', bundleGroupCode: 'default', bundleGroupName: 'default' };
+      };
 
       // 将文件转为 base64 并构建请求
-      // 关键：必须按 bundleGroups 中的 fileIds 顺序发送，以保持拖拽排序
-      // 先建立 fileId -> file 的映射
-      const fileMap = new Map(files.map(f => [f.id, f]));
-      // 按分组顺序、分组内 fileIds 顺序收集文件
-      const orderedFiles: MaterialFile[] = [];
-      bundleGroups.forEach(group => {
-        group.fileIds.forEach(fileId => {
-          const file = fileMap.get(fileId);
-          if (file) orderedFiles.push(file);
-        });
-      });
-      // 兜底：未分配的文件（理论上不应有，但以防万一）
-      files.forEach(file => {
-        if (!orderedFiles.some(f => f.id === file.id)) {
-          orderedFiles.push(file);
-        }
-      });
+      // 所有文件同属一个分组，保持原顺序
+      const orderedFiles: MaterialFile[] = files;
 
       const materials = await Promise.all(
         orderedFiles.map(async (file) => {
           const base64 = await fileToBase64(file.file);
           // 去掉 data:...;base64, 前缀
           const fileData = base64.split(',')[1] || base64;
-          const metadata = applyToAll ? batchMetadata : file.metadata;
+          // 通用素材（supportsBatchApply=false）始终使用每个文件自己的 metadata
+          const metadata = selectedScene.supportsBatchApply && applyToAll ? batchMetadata : file.metadata;
           // 解析 triggerPhrases 字符串为数组（提交时才转换）
           const triggerPhrases = typeof metadata.triggerPhrases === 'string'
             ? parseTriggerPhrases(metadata.triggerPhrases)
             : (metadata.triggerPhrases || []);
 
-          // 将分组信息作为顶层字段 bundleGroup 传递（后端按此字段分组）
-          const bundleGroup = fileIdToGroup[file.id];
+          // 自动获取分组信息（后端按 bundleGroupCode 分组）
+          const { bundleGroup, bundleGroupCode, bundleGroupName } = getAutoGroupInfo(file);
           const parsedMetadata = {
             ...metadata,
             triggerPhrases,
@@ -234,13 +228,15 @@ export function MaterialImport() {
             fileSize: file.size,
             fileData,
             metadata: parsedMetadata,
-            ...(bundleGroup ? { bundleGroup } : {}),  // 顶层字段，camelCase
+            bundleGroup,
+            bundleGroupCode,
+            bundleGroupName,
           };
         })
       );
 
       const request: MaterialImportRequest = {
-        scene: selectedScene.key,
+        scene: importScene,
         materials,
         requestId: generateRequestId('import'),
       };
@@ -276,20 +272,14 @@ export function MaterialImport() {
     }
   }, [selectedScene, files, batchMetadata, applyToAll]);
 
-  /** 步骤指示器（动态：才艺场景有 bundleGroup 步骤） */
+  /** 步骤指示器（统一流程：选择场景 -> 上传文件 -> 填写元数据 -> 确认导入） */
   const steps = useMemo(() => {
     const base: Array<{ key: WizardStep; label: string }> = [
       { key: 'scene', label: '1. 选择场景' },
       { key: 'files', label: '2. 上传文件' },
+      { key: 'metadata', label: '3. 填写元数据' },
+      { key: 'confirm', label: '4. 确认导入' },
     ];
-    if (selectedScene?.key === 'talent') {
-      base.push({ key: 'bundleGroup', label: '3. 配置分组' });
-      base.push({ key: 'metadata', label: '4. 填写元数据' });
-      base.push({ key: 'confirm', label: '5. 确认导入' });
-    } else {
-      base.push({ key: 'metadata', label: '3. 填写元数据' });
-      base.push({ key: 'confirm', label: '4. 确认导入' });
-    }
     return base;
   }, [selectedScene]);
 
@@ -304,13 +294,17 @@ export function MaterialImport() {
 
       {/* 步骤指示器 */}
       <div className="wizard-steps">
-        {steps.map((s, i) => (
-          <div key={s.key} className={`step ${step === s.key ? 'active' : ''} ${i < steps.indexOf(steps.find((x) => x.key === step)!) ? 'completed' : ''}`}>
-            <div className="step-circle">{i + 1}</div>
-            <div className="step-label">{s.label}</div>
-            {i < steps.length - 1 && <div className="step-line" />}
-          </div>
-        ))}
+        {steps.map((s, i) => {
+          const currentStepIndex = steps.findIndex((x) => x.key === step);
+          const isCompleted = i < currentStepIndex;
+          return (
+            <div key={s.key} className={`step ${step === s.key ? 'active' : ''} ${isCompleted ? 'completed' : ''}`}>
+              <div className="step-circle">{isCompleted ? '✔️' : i + 1}</div>
+              <div className="step-label">{s.label}</div>
+              {i < steps.length - 1 && <div className="step-line" />}
+            </div>
+          );
+        })}
       </div>
 
       <ErrorText message={error} />
@@ -355,32 +349,32 @@ export function MaterialImport() {
         </Card>
       )}
 
+
       {/* Step 2: 文件上传 */}
       {step === 'files' && selectedScene && (
         <Card title={`步骤 2：上传素材文件 — ${selectedScene.label}`}>
+          {selectedScene.key === 'general' && (
+            <div className="general-import-notice">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+                <circle cx="12" cy="12" r="10" />
+                <path d="M12 8v4M12 16h.01M8 12h8" />
+              </svg>
+              <div>
+                <strong>通用互动素材将导入到全局通用分组</strong>
+                <p className="hint">任何场景（带货、才艺、闲聊、知识等）均可直接调度这些素材，无需绑定特定场景</p>
+              </div>
+            </div>
+          )}
           <MaterialUploader config={selectedScene} onFilesChange={handleFilesChange} initialFiles={files} />
         </Card>
       )}
 
-      {/* Step 3: Bundle 分组配置（才艺场景专用） */}
-      {step === 'bundleGroup' && selectedScene && (
-        <Card title={`步骤 3：配置 Bundle 分组 — ${selectedScene.label}`}>
-          <BundleGroupManager
-            config={selectedScene}
-            files={files}
-            groups={bundleGroups}
-            onGroupsChange={setBundleGroups}
-            disabled={busy}
-          />
-        </Card>
-      )}
-
-      {/* Step 3/4: 元数据填写 */}
+      {/* Step 3: 元数据填写 */}
       {step === 'metadata' && selectedScene && (
         <Card title={`步骤 3：填写元数据 — ${selectedScene.label}`}>
           <MetadataForm
             config={selectedScene}
-            files={files}
+            files={displayFiles}
             batchMetadata={batchMetadata}
             onBatchMetadataChange={setBatchMetadata}
             onFileMetadataChange={handleFileMetadataChange}
@@ -398,7 +392,15 @@ export function MaterialImport() {
               <h4>场景信息</h4>
               <dl className="summary-list">
                 <dt>场景</dt>
-                <dd>{selectedScene.label}</dd>
+                <dd>
+                  {selectedScene.key === 'general'
+                    ? (
+                      <>
+                        <span className="chip chip-ok">全局通用</span> 通用互动素材（任何场景均可调度）
+                      </>
+                    )
+                    : selectedScene.label}
+                </dd>
                 <dt>文件数量</dt>
                 <dd>{files.length} 个</dd>
                 <dt>总大小</dt>
@@ -411,40 +413,35 @@ export function MaterialImport() {
             </div>
 
             <div className="summary-section">
-              <h4>元数据（将应用到{applyToAll ? '所有' : '第 1 个'}文件）</h4>
-              <pre className="metadata-json">
-                {JSON.stringify(applyToAll ? batchMetadata : files[0]?.metadata || {}, null, 2)}
-              </pre>
-            </div>
-
-            {bundleGroups.length > 0 && (
-              <div className="summary-section">
-                <h4>Bundle 分组</h4>
-                <div className="bundle-group-summary">
-                  {bundleGroups.map((group) => (
-                    <div key={group.id} className="bundle-group-item">
-                      <div className="group-name-row">
-                        <span className="group-color-dot" style={{ backgroundColor: group.color }} />
-                        <strong>{group.name}</strong>
-                        {group.description && <span className="group-desc">{group.description}</span>}
+              <h4>元数据</h4>
+              {applyToAll && selectedScene?.supportsBatchApply ? (
+                // 批量模式：显示统一的 batchMetadata
+                <pre className="metadata-json">
+                  {JSON.stringify(batchMetadata, null, 2)}
+                </pre>
+              ) : (
+                // 列表模式（通用素材、才艺视频）：显示每个文件的元数据
+                <div className="metadata-list-summary">
+                  {displayFiles.map((file, index) => (
+                    <div key={file.id} className="file-metadata-summary">
+                      <div className="file-metadata-header">
+                        <span className="file-index">{index + 1}</span>
+                        <span className="file-name">{file.name}</span>
+                        {file.typeLabel && <span className="chip chip-type">{file.typeLabel}</span>}
                       </div>
-                      <div className="group-files-list">
-                        {files.filter((f) => group.fileIds.includes(f.id)).map((file) => (
-                          <span key={file.id} className="file-tag">
-                            {file.name} <span className="chip">{file.typeLabel}</span>
-                          </span>
-                        ))}
-                      </div>
+                      <pre className="metadata-json">
+                        {JSON.stringify(file.metadata, null, 2)}
+                      </pre>
                     </div>
                   ))}
                 </div>
-              </div>
-            )}
+              )}
+            </div>
 
             <div className="summary-section">
               <h4>文件列表</h4>
               <ul className="file-summary-list">
-                {files.map((file) => (
+                {displayFiles.map((file) => (
                   <li key={file.id}>
                     <span className="file-name">{file.name}</span>
                     <span className="file-meta">

@@ -1,5 +1,17 @@
 /** 素材导入场景配置 —— 驱动前端向导的文件类型、元数据字段、校验规则 */
+import React from 'react';
 import type { SceneKey } from './ConsoleA';
+
+/** 导入模式：常规场景导入 / 通用互动素材导入 */
+export type ImportMode = 'scene' | 'general';
+
+/** 通用互动素材导入的场景配置（网关页） */
+export interface GeneralImportSceneConfig {
+  key: 'general';
+  label: '通用互动素材';
+  description: '为各场景的 Bundle Group 导入通用互动视频（鞠躬、合十、微笑、比心、飞吻等）';
+  icon: React.ReactNode;
+}
 
 /** 文件类型分组（用于上传区显示） */
 export interface FileTypeGroup {
@@ -12,6 +24,12 @@ export interface FileTypeGroup {
   /** 单组最大文件数 */
   maxCount: number;
 }
+
+/** Clip 结构类型（Bundle 结构角色：开场/正片/退场/音乐） */
+export type ClipStructType = 'opening' | 'main' | 'ending' | 'music';
+
+/** Main 子类型：专用素材 / 通用互动素材 */
+export type MainSubType = 'special' | 'general';
 
 /** 元数据字段定义 */
 export interface MetadataFieldDef {
@@ -27,12 +45,41 @@ export interface MetadataFieldDef {
   options?: Array<{ value: string; label: string }>;
   /** 占位符 */
   placeholder?: string;
-  /** 条件显示：返回 true 才渲染（如：仅当 hasVariableInfo=true 时显示相关字段） */
-  showWhen?: (formData: Record<string, any>) => boolean;
+  /** 条件显示：返回 true 才渲染
+   *  - 函数格式：(formData) => boolean
+   *  - 对象格式：{ fieldKey: allowedValues[] } 如 { triggerType: ['user_enter', 'user_gift'] }
+   */
+  showWhen?: ((formData: Record<string, any>) => boolean) | Record<string, string[]>;
   /** 辅助提示 */
   hint?: string;
   /** 校验函数 */
   validate?: (value: any) => string | null;
+}
+
+/** Clip 结构类型的显示标签映射 */
+export const CLIP_STRUCT_TYPE_LABELS: Record<ClipStructType, string> = {
+  opening: '开场视频（静音，不参与调度）',
+  main: '正片视频（静音，参与调度）',
+  ending: '退场视频（静音，不参与调度）',
+  music: '背景音乐（有声，一次性，不循环）',
+};
+
+/** Main 子类型的显示标签映射 */
+export const MAIN_SUB_TYPE_LABELS: Record<MainSubType, string> = {
+  special: '专用素材（舞蹈、乐器等，必填）',
+  general: '通用互动（鞠躬、合十、比心等，可选）',
+};
+
+/** 才艺场景的 Bundle Group 预设（英文 code 用于版本号） */
+export const TALENT_BUNDLE_GROUPS = [
+  { name: '牵丝戏', code: 'qiansi_xi', description: '牵丝戏表演' },
+  { name: '琵琶舞', code: 'pipa_wu', description: '琵琶舞表演' },
+] as const;
+
+/** Bundle Group 信息（用于通用素材导入选择目标分组） */
+export interface BundleGroupInfo {
+  name: string;
+  bundle_version: string;
 }
 
 /** 场景导入完整配置 */
@@ -53,6 +100,10 @@ export interface SceneImportConfig {
   metadataFields: MetadataFieldDef[];
   /** 是否支持「批量应用到所有文件」 */
   supportsBatchApply: boolean;
+  /** Bundle Group 列表（用于通用素材导入选择目标分组） */
+  bundle_groups?: BundleGroupInfo[];
+  /** 仅对视频文件显示元数据配置（才艺场景：音频为伴奏，不需单独配置） */
+  videoOnlyMetadata?: boolean;
 }
 
 /** 复用 ConsoleA 的分类标签 */
@@ -66,6 +117,23 @@ const CATEGORY_LABELS: Record<string, string> = {
   marketing: '营销/商品营销',
   rhythm: '节奏/节奏控制',
   fallback: '备用/异常备用',
+  outro: '退场',
+};
+
+/** 通用互动触发事件类型（调度策略） */
+export const GENERAL_TRIGGER_TYPES = [
+  { value: 'user_enter', label: '用户进场', params: ['cooldown'] },
+  { value: 'user_like', label: '用户点赞', params: ['accumulated_likes'] },
+  { value: 'user_gift', label: '用户刷礼物', params: ['cooldown', 'accumulated_gifts'] },
+  { value: 'user_share', label: '用户分享直播间', params: ['cooldown'] },
+  { value: 'user_follow', label: '用户关注', params: ['cooldown'] },
+] as const;
+
+export type GeneralTriggerType = typeof GENERAL_TRIGGER_TYPES[number]['value'];
+export type GeneralTriggerParams = {
+  cooldown?: number;              // 冷却时间（秒）
+  accumulated_likes?: number;     // 累计点赞数
+  accumulated_gifts?: number;     // 累计礼物数
 };
 
 /** 将分类数组转为 select 选项 */
@@ -76,11 +144,12 @@ function toCategoryOptions(values: string[]) {
 /** 各场景的分类列表（复用 ConsoleA 的 SCENE_STRATEGY） */
 const SCENE_CATEGORIES: Record<SceneKey, string[]> = {
   ecommerce: ['opening', 'introduction', 'demonstration', 'qa', 'interaction', 'transition', 'marketing', 'rhythm', 'fallback'],
-  talent: ['opening', 'demonstration', 'interaction', 'transition', 'rhythm', 'fallback'],
+  talent: ['opening', 'demonstration', 'interaction', 'transition', 'rhythm', 'outro', 'fallback'],
   chitchat: ['opening', 'interaction', 'qa', 'rhythm', 'fallback'],
   knowledge: ['opening', 'introduction', 'demonstration', 'qa', 'transition'],
   local: ['opening', 'introduction', 'demonstration', 'qa', 'marketing'],
   matrix: ['opening', 'interaction', 'rhythm', 'fallback'],
+  general: ['interaction'],
 };
 
 /** 触发关键词 placeholder（复用 ConsoleA 的 SCENE_STRATEGY） */
@@ -91,6 +160,7 @@ const TRIGGER_PLACEHOLDERS: Record<SceneKey, string> = {
   knowledge: '怎么入门\n举个例子\n再讲一遍',
   local: '地址在哪\n有什么套餐\n怎么走',
   matrix: '你是谁\n今天聊什么\n打个招呼',
+  general: '谢谢\n感谢\n再见\n拜拜\n爱心\n比心',
 };
 
 /** 策略动作 placeholder */
@@ -101,12 +171,27 @@ const ACTION_PLACEHOLDERS: Record<SceneKey, string> = {
   knowledge: '例如 explain / example / summarize',
   local: '例如 show_store / show_package / route',
   matrix: '例如 identity / ice_break / loop',
+  general: '例如 bow / pray / smile / heart / kiss',
 };
+
+/** 才艺场景策略动作选项（下拉选择） */
+const TALENT_ACTION_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: 'sing', label: '唱歌' },
+  { value: 'dance', label: '跳舞' },
+  { value: 'instrument', label: '乐器演奏' },
+  { value: 'costume_change', label: '换装' },
+  { value: 'encore', label: '返场/再来一遍' },
+  { value: 'intro', label: '自我介绍/开场白' },
+  { value: 'interaction', label: '互动/游戏' },
+  { value: 'special_skill', label: '特殊才艺' },
+];
 
 /** 构建单场景配置 */
 function buildConfig(key: SceneKey, label: string, description: string, overrides: Partial<SceneImportConfig> = {}): SceneImportConfig {
   const categories = SCENE_CATEGORIES[key];
-  const baseFields: MetadataFieldDef[] = [
+
+  // 基础字段（所有场景通用）
+  const commonFields: MetadataFieldDef[] = [
     {
       key: 'clipCategory',
       label: '切片环节',
@@ -118,10 +203,11 @@ function buildConfig(key: SceneKey, label: string, description: string, override
     {
       key: 'action',
       label: '策略动作',
-      type: 'text',
+      type: key === 'talent' ? 'select' : 'text',
       required: true,
-      placeholder: ACTION_PLACEHOLDERS[key],
-      hint: '用于调度引擎匹配的动作标识，建议使用英文下划线命名',
+      options: key === 'talent' ? TALENT_ACTION_OPTIONS : undefined,
+      placeholder: key === 'talent' ? '请选择策略动作' : ACTION_PLACEHOLDERS[key],
+      hint: key === 'talent' ? '选择该素材的表演动作类型' : '用于调度引擎匹配的动作标识，建议使用英文下划线命名',
     },
     {
       key: 'intent',
@@ -163,8 +249,41 @@ function buildConfig(key: SceneKey, label: string, description: string, override
     },
   ];
 
-  // 才艺、电商显示衔接姿势
-  const poseFields: MetadataFieldDef[] = ['talent', 'ecommerce'].includes(key)
+  // 才艺场景特有：clip_struct_type (结构类型) 和 main_sub_type
+  const talentFields: MetadataFieldDef[] = key === 'talent'
+    ? [
+        {
+          key: 'clip_struct_type',
+          label: '素材结构类型（必填）',
+          type: 'select',
+          required: true,
+          options: [
+            { value: 'opening', label: '开场视频（静音，不参与调度）' },
+            { value: 'main', label: '正片视频（静音，参与调度）' },
+            { value: 'ending', label: '退场视频（静音，不参与调度）' },
+            { value: 'music', label: '背景音乐（有声，一次性，不循环）' },
+          ],
+          placeholder: '请选择素材结构类型',
+          hint: '定义素材在 Bundle 中的结构角色：开场/正片/退场为视频静音；音乐为音频有声',
+        },
+        {
+          key: 'main_sub_type',
+          label: '正片子类型',
+          type: 'select',
+          required: false,
+          options: [
+            { value: 'special', label: '专用素材（舞蹈、乐器等，必填）' },
+            { value: 'general', label: '通用互动（鞠躬、合十、比心等，可选）' },
+          ],
+          placeholder: '仅 clip_struct_type=main 时必填',
+          hint: 'main.special 为必填，main.general 为可选',
+          showWhen: (formData) => formData?.clip_struct_type === 'main',
+        },
+      ]
+    : [];
+
+  // 电商显示衔接姿势
+  const poseFields: MetadataFieldDef[] = key === 'ecommerce'
     ? [
         { key: 'inPose', label: '入姿势', type: 'text', required: false, placeholder: '例如：站立、坐姿、走入画面' },
         { key: 'outPose', label: '出姿势', type: 'text', required: false, placeholder: '例如：鞠躬、转身离场、淡出' },
@@ -239,7 +358,8 @@ function buildConfig(key: SceneKey, label: string, description: string, override
     : [];
 
   const fields = [
-    ...baseFields,
+    ...commonFields,
+    ...talentFields,
     ...poseFields,
     ...skuField,
     ...localFields,
@@ -278,9 +398,15 @@ export const SCENE_IMPORT_CONFIGS: Record<SceneKey, SceneImportConfig> = {
       { type: 'audio', label: '音乐/伴奏', accept: 'audio/mpeg,audio/mp3,audio/wav,audio/ogg,audio/aac', maxCount: 20 },
     ],
     maxTotalFiles: 20,
-    metadataFields: buildConfig('talent', '', '').metadataFields.map((f) =>
-      f.key === 'triggerPhrases' ? { ...f, hint: '换行或逗号分隔，最多 50 条；音乐类切片建议填写歌名/歌手作为触发词' } : f
-    ),
+    metadataFields: buildConfig('talent', '', '').metadataFields
+      .filter((f) => !['action', 'intent', 'role', 'interruptible'].includes(f.key)) // 才艺场景仅保留切片环节、触发关键词、clipType、mainSubType
+      .map((f) =>
+        f.key === 'triggerPhrases' ? { ...f, required: false, hint: '换行或逗号分隔，最多 50 条；可选填' } : f
+      ),
+    // 标记：才艺场景仅对视频文件显示元数据配置
+    videoOnlyMetadata: true,
+    // 才艺场景不支持批量应用，每个视频单独配置
+    supportsBatchApply: false,
   }),
   chitchat: buildConfig('chitchat', '闲聊互动', '陪聊、情绪回应、开场白切片；轻量级、高频复用', {
     fileTypes: [{ type: 'video', label: '视频文件', accept: 'video/mp4,video/webm,video/quicktime', maxCount: 20 }],
@@ -302,6 +428,64 @@ export const SCENE_IMPORT_CONFIGS: Record<SceneKey, SceneImportConfig> = {
   matrix: buildConfig('matrix', '矩阵号', '统一身份、低延迟循环切片；强调一致性与批量复用', {
     fileTypes: [{ type: 'video', label: '视频文件', accept: 'video/mp4,video/webm,video/quicktime', maxCount: 50 }],
     maxTotalFiles: 50,
+  }),
+  general: buildConfig('general', '通用互动素材', '为各场景的 Bundle Group 导入通用互动视频/音频，按触发事件类型配置调度策略', {
+    fileTypes: [
+      { type: 'video', label: '视频文件', accept: 'video/mp4,video/webm,video/quicktime', maxCount: 20 },
+      { type: 'audio', label: '音频文件', accept: 'audio/mpeg,audio/mp3,audio/wav,audio/ogg,audio/aac', maxCount: 20 },
+    ],
+    maxTotalFiles: 20,
+    metadataFields: [
+      {
+        key: 'triggerType',
+        label: '触发事件类型（必填）',
+        type: 'select',
+        required: true,
+        options: GENERAL_TRIGGER_TYPES.map(t => ({ value: t.value, label: t.label })),
+        placeholder: '请选择触发事件类型',
+        hint: '选择该素材响应的互动事件类型',
+      },
+      // 冷却时间参数（用户进场、用户刷礼物、用户分享直播间、用户关注）
+      {
+        key: 'cooldown',
+        label: '冷却时间（秒）',
+        type: 'number',
+        required: false,
+        placeholder: '例如：30',
+        hint: '同一素材两次播放之间的最小间隔，0 表示无冷却',
+        showWhen: (formData) => ['user_enter', 'user_gift', 'user_share', 'user_follow'].includes(formData?.triggerType),
+      },
+      // 累计点赞数参数（用户点赞）
+      {
+        key: 'accumulated_likes',
+        label: '累计点赞数',
+        type: 'number',
+        required: false,
+        placeholder: '例如：10',
+        hint: '达到该点赞数时触发播放，0 表示每次点赞都触发',
+        showWhen: (formData) => formData?.triggerType === 'user_like',
+      },
+      // 累计礼物数参数（用户刷礼物）
+      {
+        key: 'accumulated_gifts',
+        label: '累计礼物数',
+        type: 'number',
+        required: false,
+        placeholder: '例如：5',
+        hint: '达到该礼物数时触发播放，配合冷却时间使用',
+        showWhen: (formData) => formData?.triggerType === 'user_gift',
+      },
+      // 触发关键词（选填，保留兼容性）
+      {
+        key: 'triggerPhrases',
+        label: '触发关键词（选填）',
+        type: 'textarea',
+        required: false,
+        placeholder: '谢谢\n感谢\n再见\n拜拜\n爱心\n比心',
+        hint: '备用触发词，换行或逗号分隔，最多 50 条；可留空',
+      },
+    ],
+    supportsBatchApply: false,
   }),
 };
 

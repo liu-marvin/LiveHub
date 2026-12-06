@@ -1,15 +1,15 @@
 {
-  "activated_at_ms": 1796459730891,
-  "bundle_version": "v-talent-20261205150107",
-  "content_sha256": "03b28b3b374f3574986effab0c475fc5f8068f6d8fe7f4c9307738adad519c1c",
+  "activated_at_ms": 1796521296153,
+  "bundle_version": "v-talent-qiansi_xi-20261206093940",
+  "content_sha256": "4f92a6f2151c7eff59e525ecade5d21539fba9cc5826ed7b7b2410a282e8920d",
   "env": "LIVE",
   "extra": {
     "bundle_versions": [
-      "v-talent-20261205150107",
+      "v-talent-qiansi_xi-20261206093940",
       "v-talentda-aab9cdd5684e"
     ],
     "scene": "talent"
   },
-  "prev_version": "v-BND05b48-426ae8d4e7cf",
+  "prev_version": "v-talent-qiansi_xi-20261206093940",
   "state": "active"
 }

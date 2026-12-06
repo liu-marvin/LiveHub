@@ -10,6 +10,7 @@ obs-websocket v5 下发 StartStreaming / StopStreaming，并把切片写入 OBS
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -37,6 +38,8 @@ from .obs_client import (
 
 LIVE = "live"
 UNCONFIGURED = "unconfigured"
+
+log = logging.getLogger(__name__)
 MAX_RESTART = 3
 RESTART_COOLDOWN_MS = 3000
 # End-of-media detection is on the playback path; a 1s tick leaves a visible
@@ -49,6 +52,7 @@ MIN_SWITCH_INTERVAL_MS = 3000
 _READ = RestrictedObsClient()
 _WRITE = FullObsClient()
 _CLIP_SWITCH_HOOK: Callable[[str], None] = None
+_CLIP_ENDED_HOOK: Callable[[str], None] = None  # clip 播放结束回调
 
 # A/B 双缓冲导演器单例：全局复用，实现无缝切换
 _DIRECTOR: ObsDirector | None = None
@@ -74,6 +78,12 @@ def set_clip_switch_hook(hook: Callable[[str], None] | None) -> None:
     """注入自动切片的通知回调（由 B 应用层广播给导演台）。"""
     global _CLIP_SWITCH_HOOK
     _CLIP_SWITCH_HOOK = hook
+
+
+def set_clip_ended_hook(hook: Callable[[str], None] | None) -> None:
+    """注入 clip 播放结束回调（由 BundleStateMachine 处理 ending/music 结束）。"""
+    global _CLIP_ENDED_HOOK
+    _CLIP_ENDED_HOOK = hook
 
 
 def set_last_error(message: str) -> None:
@@ -319,6 +329,42 @@ def _is_media_playing() -> bool:
         return False
 
 
+def _get_clip_audio_config(bundles_dir: Path, active: dict | None, clip_id: str) -> dict:
+    """从 manifest 读取切片的音频配置。
+
+    核心规则：
+    - opening/main/ending (视频) → muted=True, volume_db=-60, looping=False
+    - music (音频) → muted=False, volume_db=0, looping=False
+    - general_audio (音频) → muted=False, volume_db=0, looping=False
+    """
+    default_config = {"muted": True, "volume_db": -60.0, "looping": False, "clip_type": "main", "is_music": False}
+
+    if not active:
+        return default_config
+
+    for version in _active_versions(active):
+        manifest_path = Path(bundles_dir) / str(version) / "manifest.json"
+        if not manifest_path.exists():
+            continue
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for c in data.get("clips", []):
+            if str(c.get("clip_id")) != str(clip_id):
+                continue
+            clip_type = c.get("clip_type", "main")
+            # 视频类型：静音
+            if clip_type in ("opening", "main", "ending"):
+                return {"muted": True, "volume_db": -60.0, "looping": False, "clip_type": clip_type, "is_music": False}
+            # 音频类型：有声
+            elif clip_type == "music":
+                return {"muted": False, "volume_db": 0.0, "looping": False, "clip_type": clip_type, "is_music": True}
+            # 未知类型默认静音
+            return default_config
+    return default_config
+
+
 def _get_clip_interruptible(bundles_dir: Path, active: dict | None, clip_id: str) -> bool:
     """从 manifest 读取切片的 interruptible 标志（默认 False，不可打断）。
 
@@ -353,14 +399,26 @@ def _serialize_playout(operation):
 
 
 @_serialize_playout
-def switch_clip(clip_id: str, bundles_dir: Path, active: dict | None,
-                request_id: str) -> dict[str, Any]:
+def switch_clip(
+    clip_id: str,
+    bundles_dir: Path,
+    active: dict | None,
+    request_id: str,
+    *,
+    muted: bool = False,
+    is_music: bool = False,
+) -> dict[str, Any]:
     """事件驱动的媒体源切换：使用 A/B 双缓冲导演器实现无缝切换。
 
     核心策略：
     1. 不可打断守卫：当前切片正在播放且 interruptible=False 时拒绝切换
     2. 双缓冲无缝切换：预加载 standby 槽位 → 120ms 音频交叉淡化 → 瞬时视频切换
     3. 单缓冲回退：未配置双槽位时自动回退 RESTART 模式（有黑帧风险）
+
+    音频控制（新增）：
+    - muted=True: 视频静音播放 (volume_db=-60dB)
+    - is_music=True: 音乐 clip 有声播放 (volume_db=0dB, looping=False)
+    - 默认: 从 manifest 读取 clip_type 决定
     """
     try:
         with _RUNTIME.lock:
@@ -381,9 +439,64 @@ def switch_clip(clip_id: str, bundles_dir: Path, active: dict | None,
                 _RUNTIME.last_error = f"clip media not found for {clip_id}"
                 return {"accepted": False, "error": _RUNTIME.last_error}
 
+        # 获取音频配置：显式参数优先，其次从 manifest 读取
+        if muted:
+            audio_config = {"muted": True, "volume_db": -60.0, "looping": False}
+        elif is_music:
+            audio_config = {"muted": False, "volume_db": 0.0, "looping": False}
+        else:
+            audio_config = _get_clip_audio_config(Path(bundles_dir), active, clip_id)
+
         # 使用 ObsDirector 进行无缝切换（双缓冲或单缓冲回退）
         director = _get_director()
-        result = director.switch(str(path))
+
+        # 准备 standby 槽位（双缓冲模式）
+        if director.dual_buffer:
+            slot = director.standby()
+            source = director.slots[slot]
+            # 隐藏 standby 槽位
+            hidden = director.set_slot_visible(source, False)
+            if not hidden.accepted:
+                return {"accepted": False, "error": hidden.detail}
+            # 设置音量（静音时 -60dB，有声时 0dB）
+            director._set_volume_with_retry(source, audio_config["volume_db"], verify=True)
+            # 加载媒体文件
+            prep = director.client.call("SetInputSettings", {
+                "inputName": source,
+                "inputSettings": {
+                    "local_file": str(path),
+                    "looping": audio_config["looping"],
+                    "clear_on_media_end": False,
+                    "close_when_inactive": False,
+                    "restart_on_activate": False,
+                },
+            })
+            if not prep.accepted:
+                return {"accepted": False, "error": prep.detail}
+            director.loaded[slot] = str(path)
+        else:
+            # 单缓冲模式：直接设置当前源
+            source = director.media_source
+            director._set_volume_with_retry(source, audio_config["volume_db"], verify=True)
+            prep = director.client.call("SetInputSettings", {
+                "inputName": source,
+                "inputSettings": {
+                    "local_file": str(path),
+                    "looping": audio_config["looping"],
+                    "clear_on_media_end": False,
+                    "close_when_inactive": False,
+                    "restart_on_activate": False,
+                },
+            })
+            if not prep.accepted:
+                return {"accepted": False, "error": prep.detail}
+            director.loaded[0] = str(path)
+
+        # 执行切换（双缓冲：A/B 交叉淡化；单缓冲：RESTART）
+        if director.dual_buffer:
+            result = director.switch(str(path))
+        else:
+            result = director._switch_single_buffer(str(path))
 
         if not result.accepted:
             _RUNTIME.last_error = result.detail
@@ -400,13 +513,81 @@ def switch_clip(clip_id: str, bundles_dir: Path, active: dict | None,
 
         return {"accepted": True, "clip_id": clip_id,
                 "source": director.slots[director.active] if director.dual_buffer else MEDIA_SOURCE,
-                "request_id": request_id, "mode": "dual_buffer" if director.dual_buffer else "single_buffer"}
+                "request_id": request_id,
+                "mode": "dual_buffer" if director.dual_buffer else "single_buffer",
+                "audio_config": audio_config}
 
     except (ObsUnavailable, OSError, RuntimeError, ValueError) as exc:
         message = f"OBS clip switch failed for {clip_id}: {type(exc).__name__}: {exc}"
         with _RUNTIME.lock:
             _RUNTIME.last_error = message
         return {"accepted": False, "error": message}
+
+
+def duck_music(duration_ms: int = 120) -> bool:
+    """触发音乐鸭降：将当前活跃槽位的音乐音量从 0dB 淡入淡出到 -60dB。
+
+    用于通用音频播放时背景音乐降低音量。
+    仅双缓冲模式支持。
+    """
+    director = _get_director()
+    if not director.dual_buffer:
+        log.warning("duck_music: not in dual buffer mode, skipping")
+        return False
+
+    source = director.slots[director.active]
+    return _duck_audio(source, target_db=-60.0, fade_ms=duration_ms)
+
+
+def restore_music(duration_ms: int = 120) -> bool:
+    """恢复音乐音量：将当前活跃槽位的音乐音量从 -60dB 淡入淡出到 0dB。
+
+    用于通用音频播放结束后背景音乐恢复。
+    仅双缓冲模式支持。
+    """
+    director = _get_director()
+    if not director.dual_buffer:
+        log.warning("restore_music: not in dual buffer mode, skipping")
+        return False
+
+    source = director.slots[director.active]
+    return _duck_audio(source, target_db=0.0, fade_ms=duration_ms)
+
+
+def _duck_audio(source: str, target_db: float, fade_ms: int = 120) -> bool:
+    """单轨音频淡入淡出（不切换视频）。
+
+    Args:
+        source: OBS 音频源名称
+        target_db: 目标音量
+        fade_ms: 淡入淡出时长（毫秒）
+
+    Returns:
+        是否成功
+    """
+    director = _get_director()
+    steps = 4
+    step_ms = fade_ms / steps
+
+    # 确定起始音量
+    current_db = 0.0 if target_db == -60.0 else -60.0
+
+    # 强制设置起始音量
+    director._set_volume_with_retry(source, current_db, verify=True)
+
+    for i in range(1, steps + 1):
+        t = i / steps
+        if target_db == -60.0:
+            db = round(current_db - 60.0 * t, 2)  # 0 → -60
+        else:
+            db = round(current_db + 60.0 * t, 2)  # -60 → 0
+        director._set_volume_with_retry(source, db, verify=True)
+        if _v5() is not None:
+            time.sleep(step_ms / 1000.0)
+
+    # 最终修正
+    director._set_volume_with_retry(source, target_db, verify=True)
+    return True
 
 
 def _start_streaming() -> bool:
@@ -428,11 +609,24 @@ def _wait_streaming(expected: bool, *, timeout_s: float = 2.0) -> bool:
 
 
 @_serialize_playout
-def play(clip_id: str, bundles_dir: Path, active: dict | None,
-         request_id: str, *, is_restart: bool = False) -> dict[str, Any]:
+def play(
+    clip_id: str,
+    bundles_dir: Path,
+    active: dict | None,
+    request_id: str,
+    *,
+    is_restart: bool = False,
+    muted: bool = False,
+    is_music: bool = False,
+) -> dict[str, Any]:
     """把切片写入 OBS 媒体源并启动 OBS 推流（零黑帧、零重影版本）。
 
     加载首个媒体源、启动推流并显式启动首片。
+
+    音频控制（新增）：
+    - muted=True: 视频静音播放 (volume_db=-60dB)
+    - is_music=True: 音乐 clip 有声播放 (volume_db=0dB, looping=False)
+    - 默认: 从 manifest 读取 clip_type 决定
     """
     with _RUNTIME.lock:
         entry = {"request_id": request_id, "clip_id": clip_id, "at_ms": wall_ms()}
@@ -450,6 +644,14 @@ def play(clip_id: str, bundles_dir: Path, active: dict | None,
     if _obs_streaming() is None:
         return {"accepted": False, "error": _RUNTIME.last_error}
 
+    # 获取音频配置
+    if muted:
+        audio_config = {"muted": True, "volume_db": -60.0, "looping": False}
+    elif is_music:
+        audio_config = {"muted": False, "volume_db": 0.0, "looping": False}
+    else:
+        audio_config = _get_clip_audio_config(Path(bundles_dir), active, clip_id)
+
     director = _get_director()
     source = director.slots[0] if director.dual_buffer else director.media_source
     if director.dual_buffer:
@@ -459,9 +661,13 @@ def play(clip_id: str, bundles_dir: Path, active: dict | None,
             return {"accepted": False, "error": reset.detail}
     prep = director.client.call("SetInputSettings", {
         "inputName": source,
-        "inputSettings": {"local_file": str(path), "looping": False,
-                          "clear_on_media_end": False, "close_when_inactive": False,
-                          "restart_on_activate": False},
+        "inputSettings": {
+            "local_file": str(path),
+            "looping": audio_config["looping"],
+            "clear_on_media_end": False,
+            "close_when_inactive": False,
+            "restart_on_activate": False,
+        },
     })
     if not prep.accepted:
         _RUNTIME.last_error = prep.detail
@@ -495,7 +701,8 @@ def play(clip_id: str, bundles_dir: Path, active: dict | None,
     if not receipt.accepted:
         _RUNTIME.last_error = receipt.detail
         return {"accepted": False, "error": receipt.detail}
-    director._set_volume_with_retry(source, 0.0, verify=True)
+    # 设置音量
+    director._set_volume_with_retry(source, audio_config["volume_db"], verify=True)
 
     director.active = 0
     director.loaded[0] = str(path)
@@ -519,7 +726,8 @@ def play(clip_id: str, bundles_dir: Path, active: dict | None,
             "source": source, "scene": SCENE_AI_LIVE,
             "restart_count": _RUNTIME.restart_count,
             "rtmp_endpoint_redacted": _RUNTIME.rtmp_server_redacted,
-            "mode": "dual_buffer" if director.dual_buffer else "single_buffer"}
+            "mode": "dual_buffer" if director.dual_buffer else "single_buffer",
+            "audio_config": audio_config}
 
 
 @_serialize_playout
@@ -607,6 +815,15 @@ def watch_media(bundles_dir: Path, active: dict[str, Any] | None) -> None:
             return
         next_id = _next_clip_id(Path(bundles_dir), active, current)
         if not next_id or next_id == current:
+            # 当前 clip 结束但没有下一 clip（如 music 结束触发冷场）
+            # 触发 clip ended 回调
+            ended_hook = _CLIP_ENDED_HOOK
+            if ended_hook is not None and current:
+                try:
+                    ended_hook(current)
+                except Exception as exc:
+                    with _RUNTIME.lock:
+                        _RUNTIME.last_error = f"clip ended hook failed: {type(exc).__name__}: {exc}"
             return
         if state != MEDIA_ENDED:
             path = _clip_path(Path(bundles_dir), active, next_id)
@@ -625,6 +842,15 @@ def watch_media(bundles_dir: Path, active: dict[str, Any] | None) -> None:
         except Exception as exc:
             with _RUNTIME.lock:
                 _RUNTIME.last_error = f"clip switch hook failed: {type(exc).__name__}: {exc}"
+
+    # 触发 clip ended 回调（用于 BundleStateMachine 处理 ending/music 结束）
+    ended_hook = _CLIP_ENDED_HOOK
+    if ended_hook is not None and current:
+        try:
+            ended_hook(current)
+        except Exception as exc:
+            with _RUNTIME.lock:
+                _RUNTIME.last_error = f"clip ended hook failed: {type(exc).__name__}: {exc}"
 
 
 def supervise(bundles_dir: Path, active_getter: Callable[[], dict | None]) -> None:

@@ -6,7 +6,10 @@
       "key": "ecommerce",
       "label": "直播带货",
       "bundle_groups": [
-        { "name": "default", "bundle_version": "v-BND05b48-426ae8d4e7cf" }
+        {
+          "name": "default",
+          "bundle_version": "v-BND05b48-426ae8d4e7cf"
+        }
       ],
       "event_library": "scene_events/ecommerce.json"
     },
@@ -14,8 +17,14 @@
       "key": "talent",
       "label": "才艺直播",
       "bundle_groups": [
-        { "name": "牵丝戏", "bundle_version": "v-talent-20261205150107" },
-        { "name": "琵琶舞", "bundle_version": "v-talentda-aab9cdd5684e" }
+        {
+          "name": "牵丝戏",
+          "bundle_version": "v-talent-qiansi_xi-20261206093940"
+        },
+        {
+          "name": "琵琶舞",
+          "bundle_version": "v-talentda-aab9cdd5684e"
+        }
       ],
       "event_library": "scene_events/talent.json"
     },
@@ -23,7 +32,10 @@
       "key": "chitchat",
       "label": "情感陪聊",
       "bundle_groups": [
-        { "name": "default", "bundle_version": null }
+        {
+          "name": "default",
+          "bundle_version": null
+        }
       ],
       "event_library": "scene_events/chitchat.json"
     },
@@ -31,7 +43,10 @@
       "key": "knowledge",
       "label": "知识讲解",
       "bundle_groups": [
-        { "name": "default", "bundle_version": null }
+        {
+          "name": "default",
+          "bundle_version": null
+        }
       ],
       "event_library": "scene_events/knowledge.json"
     },
@@ -39,7 +54,10 @@
       "key": "local",
       "label": "本地生活",
       "bundle_groups": [
-        { "name": "default", "bundle_version": null }
+        {
+          "name": "default",
+          "bundle_version": null
+        }
       ],
       "event_library": "scene_events/local.json"
     },
@@ -47,7 +65,10 @@
       "key": "matrix",
       "label": "矩阵直播",
       "bundle_groups": [
-        { "name": "default", "bundle_version": null }
+        {
+          "name": "default",
+          "bundle_version": null
+        }
       ],
       "event_library": "scene_events/matrix.json"
     }

@@ -5,15 +5,20 @@ interface SceneSelectorProps {
   scenes: SceneImportConfig[];
   onSelect: (scene: SceneImportConfig) => void;
   selectedScene?: SceneImportConfig;
+  inline?: boolean;
 }
 
-export function SceneSelector({ scenes, onSelect, selectedScene }: SceneSelectorProps) {
+export function SceneSelector({ scenes, onSelect, selectedScene, inline }: SceneSelectorProps) {
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
 
   return (
-    <div className="scene-selector">
-      <h2>选择导入场景</h2>
-      <p className="hint">不同场景支持的素材类型、元数据字段不同，请根据实际业务选择</p>
+    <div className={`scene-selector ${inline ? 'inline' : ''}`}>
+      {!inline && (
+        <>
+          <h2>选择导入场景</h2>
+          <p className="hint">不同场景支持的素材类型、元数据字段不同，请根据实际业务选择</p>
+        </>
+      )}
 
       <div className="scene-grid" role="listbox" aria-label="导入场景">
         {scenes.map((scene) => {
@@ -97,6 +102,12 @@ const SCENE_ICONS: Record<string, React.ReactNode> = {
       <rect x="14" y="3" width="7" height="7" rx="1" />
       <rect x="3" y="14" width="7" height="7" rx="1" />
       <rect x="14" y="14" width="7" height="7" rx="1" />
+    </svg>
+  ),
+  general: (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+      <circle cx="12" cy="12" r="10" />
+      <path d="M12 8v4M12 16h.01M8 12h8M12 4v2M12 18v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
     </svg>
   ),
 };

@@ -116,9 +116,7 @@ export interface SceneParamsPayload {
   interruptible?: boolean;
   in_pose?: string;
   out_pose?: string;
-  // 才艺编舞模式
-  dance_style?: string;
-}
+  }
 
 export interface GeneratePayload {
   theme: string;
@@ -264,7 +262,7 @@ export interface ClipMetrics {
 }
 
 /** ===== 素材导入相关类型 ===== */
-export type SceneKey = 'ecommerce' | 'talent' | 'chitchat' | 'knowledge' | 'local' | 'matrix';
+export type SceneKey = 'ecommerce' | 'talent' | 'chitchat' | 'knowledge' | 'local' | 'matrix' | 'general';
 
 export interface MaterialFile {
   id: string;
@@ -286,8 +284,17 @@ export interface MaterialMetadata {
   interruptible?: boolean;
   inPose?: string;
   outPose?: string;
-  danceStyle?: string;
   [key: string]: unknown;
+}
+
+/** Bundle 分组配置 */
+export interface BundleGroup {
+  id: string;
+  name: string;
+  code: string;       // 英文 code，用于版本号命名
+  description: string;
+  fileIds: string[];  // 属于该分组的文件 ID
+  color: string;      // UI 区分颜色
 }
 
 // Re-export from materialImportConfig for consistency
@@ -308,6 +315,6 @@ export interface MaterialImportRequest {
 export interface MaterialImportResponse {
   accepted: boolean;
   importedBundleCount: number;
-  bundles?: Array<{ bundleVersion: string; clips: Array<{ clipId: string; clipCategory?: string; action?: string; fileName: string }> }>;
+  bundles?: Array<{ bundleVersion: string; bundleGroup?: string; bundleGroupCode?: string; clips: Array<{ clipId: string; clipCategory?: string; action?: string; fileName: string }> }>;
   errors?: Array<{ fileName: string; error: string }>;
 }

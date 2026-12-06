@@ -24,7 +24,7 @@ from typing import cast
 SCENES_FILE = "scenes.json"
 _KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 _VERSION_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
-_GROUP_NAME_RE = re.compile(r"^[一-龥a-zA-Z][一-龥a-zA-Z0-9_]{0,31}$")
+_GROUP_NAME_RE = re.compile(r"^[一-龥a-zA-Z][一-龥a-zA-Z0-9_-]{0,31}$")
 
 
 @dataclass(frozen=True)
@@ -56,6 +56,9 @@ class SceneConfig:
     bundle_groups: tuple[BundleGroupConfig, ...]
     event_library: str | None
     presets: tuple[EventPreset, ...] = ()
+    # 冷场策略配置
+    cold_scene_strategy: str = "round_robin"  # round_robin | weighted | fixed_sequence | disabled
+    cold_scene_config: dict | None = None
 
     @property
     def configured(self) -> bool:
@@ -87,6 +90,8 @@ class SceneConfig:
             "event_library": self.event_library,
             "configured": self.configured,
             "events": [p.as_dict() for p in self.presets],
+            "cold_scene_strategy": self.cold_scene_strategy,
+            "cold_scene_config": self.cold_scene_config,
         }
 
 
@@ -226,8 +231,14 @@ def _parse_scene(root: Path, item: object, seen: set[str]) -> SceneConfig:
     label = _require_str(data, "label", f"scene {key}")
     bundle_groups = _parse_bundle_groups(data, f"scene {key}")
     library = _optional_str(data, "event_library", f"scene {key}")
+    # 冷场策略配置（可选）
+    cold_scene_strategy = _optional_str(data, "cold_scene_strategy", f"scene {key}") or "round_robin"
+    cold_scene_config_raw = data.get("cold_scene_config")
+    cold_scene_config = cold_scene_config_raw if isinstance(cold_scene_config_raw, dict) else None
     return SceneConfig(key=key, label=label, bundle_groups=bundle_groups,
-                       event_library=library, presets=_load_presets(root, library, key))
+                       event_library=library, presets=_load_presets(root, library, key),
+                       cold_scene_strategy=cold_scene_strategy,
+                       cold_scene_config=cold_scene_config)
 
 
 def load_catalog(config_dir: str | Path) -> SceneCatalog:

@@ -43,6 +43,14 @@ class BState:
     rules: Any = None
     # 本场礼物贡献榜：由 policy.rank_enabled 决定是否启用。
     rank: Any = None
+    # 新架构：场景控制器（管理 bundle 状态机）
+    scene_controller: Any = None
+    # General Audio 管理器
+    general_audio_manager: Any = None
+    # 冷场策略引擎
+    cold_scene_engine: Any = None
+    # 互动追踪器
+    interaction_tracker: Any = None
 
 
 def build_default_state(db_path: str | Path | None = None,

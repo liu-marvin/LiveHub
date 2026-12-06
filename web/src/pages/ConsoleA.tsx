@@ -3,7 +3,7 @@ import { ApiError, get, post } from '../lib/api';
 import type { GeneratePayload, SceneParamsPayload, StatusA, SSEEvent } from '../types';
 import { Card, ErrorText, Stat } from '../components/ui';
 
-export type SceneKey = 'ecommerce' | 'talent' | 'chitchat' | 'knowledge' | 'local' | 'matrix';
+export type SceneKey = 'ecommerce' | 'talent' | 'chitchat' | 'knowledge' | 'local' | 'matrix' | 'general';
 
 interface SceneForm {
   theme: string;
@@ -37,9 +37,6 @@ interface SceneForm {
   inPose: string;
   outPose: string;
   background: string;
-  // 才艺编舞模式新增字段
-  dance_mode: boolean;
-  dance_style: string;
 }
 
 interface CategoryOption {
@@ -147,6 +144,16 @@ const SCENE_STRATEGY: Record<SceneKey, StrategyConfig> = {
     showInterruptible: false,
     hint: '矩阵号切片强调统一身份与低延迟循环，不绑定单一商品。',
   },
+  general: {
+    showProduct: false,
+    categories: categories(['interaction']),
+    actionPlaceholder: '例如 bow / pray / smile / heart / kiss',
+    triggerPlaceholder: '谢谢 / 感谢 / 再见 / 拜拜 / 爱心 / 比心',
+    showPoses: false,
+    showVariableInfo: false,
+    showInterruptible: true,
+    hint: '通用互动素材：鞠躬、合十、微笑、比心、飞吻等，导入后自动归入各场景的 Bundle Group。',
+  },
 };
 
 function allowedCategory(scene: SceneKey, value: string): string {
@@ -173,6 +180,7 @@ const SCENES: { key: SceneKey; label: string }[] = [
   { key: 'knowledge', label: '知识讲解' },
   { key: 'local', label: '本地生活' },
   { key: 'matrix', label: '矩阵号' },
+  { key: 'general', label: '通用互动素材' },
 ];
 
 const SCENE_FIELDS: Record<SceneKey, FieldDef[]> = {
@@ -214,6 +222,11 @@ const SCENE_FIELDS: Record<SceneKey, FieldDef[]> = {
     { key: 'roomCount', label: '房间/账号数量', kind: 'number' },
     { key: 'suffix', label: '差异化后缀', kind: 'text', placeholder: '例如：-直播间A' },
   ],
+  general: [
+    { key: 'person', label: '人物形象', kind: 'image' },
+    { key: 'clipCategory', label: '切片环节', kind: 'text', placeholder: '固定为 interaction' },
+    { key: 'action', label: '互动动作', kind: 'text', placeholder: '例如：bow / pray / smile / heart / kiss' },
+  ],
 };
 
 function emptyForm(): SceneForm {
@@ -226,8 +239,6 @@ function emptyForm(): SceneForm {
     productId: '', clipCategory: '', action: '', triggerPhrases: '',
     hasVariableInfo: false, interruptible: false, inPose: '', outPose: '',
     background: '',
-    dance_mode: false,
-    dance_style: 'freestyle',
   };
 }
 
@@ -317,7 +328,7 @@ export function ConsoleA({ onAssetsChanged: _onAssetsChanged }: { onAssetsChange
   const [status, setStatus] = useState<StatusA | null>(null);
   const [forms, setForms] = useState<Record<SceneKey, SceneForm>>(() => ({
     ecommerce: emptyForm(), talent: emptyForm(), chitchat: emptyForm(),
-    knowledge: emptyForm(), local: emptyForm(), matrix: emptyForm(),
+    knowledge: emptyForm(), local: emptyForm(), matrix: emptyForm(), general: emptyForm(),
   }));
   const [activeScene, setActiveScene] = useState<SceneKey>('ecommerce');
   const [batchCount, setBatchCount] = useState(10);
@@ -394,8 +405,6 @@ export function ConsoleA({ onAssetsChanged: _onAssetsChanged }: { onAssetsChange
       interruptible: form.interruptible,
       in_pose: form.inPose || undefined,
       out_pose: form.outPose || undefined,
-      // 才艺编舞模式参数
-      dance_style: form.dance_mode ? form.dance_style : undefined,
     };
     const theme = form.theme || form.productIntro || form.chatTopic
       || form.courseTopic || form.storeName || '';
@@ -405,7 +414,7 @@ export function ConsoleA({ onAssetsChanged: _onAssetsChanged }: { onAssetsChange
       scenes: [activeScene],
       scene_params: sceneParams,
       request_id: `web-gen-${Date.now()}`,
-      render_provider: form.dance_mode ? "dance" : "local",
+      render_provider: activeScene === 'talent' ? "dance" : "local",
     };
 
     setBusy(true);

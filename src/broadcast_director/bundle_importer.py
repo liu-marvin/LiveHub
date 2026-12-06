@@ -532,24 +532,33 @@ def import_materials(
 
     tax = taxonomy if taxonomy is not None else _taxonomy(policy)
 
-    # 按 bundle_group 分组（才艺场景），或全部放入单一 bundle
+    # 按 bundle_group 分组（才艺场景）：优先使用 bundleGroupCode 分组，fallback 到 bundleGroup
     groups: dict[str, list[dict]] = {}
     for m in materials:
-        bundle_group = m.get("bundleGroup") or "default"
-        if bundle_group not in groups:
-            groups[bundle_group] = []
-        groups[bundle_group].append(m)
+        # 修复：按 code 分组，而非 ID；获取 code 用于分组键
+        bundle_group_code = m.get("bundleGroupCode") or m.get("bundleGroup") or "default"
+        if bundle_group_code not in groups:
+            groups[bundle_group_code] = []
+        groups[bundle_group_code].append(m)
 
     all_bundles: list[dict] = []
     total_clips = 0
 
-    for bundle_group, group_materials in groups.items():
-        # 生成 bundle 版本号：scene + group + timestamp
+    for bundle_group_code, group_materials in groups.items():
+        # bundle_group_code 已作为分组键（来自 bundleGroupCode 或 fallback）
+        # 从第一个 material 获取 bundleGroupName（用于 manifest 显示）
+        bundle_group_name = group_materials[0].get("bundleGroupName") or bundle_group_code
+
         timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-        if bundle_group == "default":
+        if scene == "general":
+            # 通用素材：全局 bundle，任何场景都可调度
+            bundle_version = f"v-general-{bundle_group_code}-{timestamp}"
+            bundle_group_name = "general"
+        elif bundle_group_code == "default":
             bundle_version = f"v-{scene}-{timestamp}"
         else:
-            bundle_version = f"v-{scene}-{bundle_group}-{timestamp}"
+            # 才艺场景：使用英文 code
+            bundle_version = f"v-{scene}-{bundle_group_code}-{timestamp}"
 
         bundle_dir = bundles / bundle_version
         bundle_dir.mkdir(parents=True, exist_ok=True)
@@ -576,7 +585,12 @@ def import_materials(
                 "document": ".pdf",
             }
             ext = ext_map.get(file_type, "")
-            clip_id = f"{scene}-{bundle_group}-{idx}-{timestamp}"
+            # clip_id 前缀：通用素材用 general，普通场景用 scene 名称
+            clip_prefix = "general" if scene == "general" else scene
+            # clip_id 使用中文分组名（设计要求：talent-牵丝戏-0-timestamp）
+            # 对中文名做安全转换：仅保留中文、字母、数字、下划线
+            safe_group_name = re.sub(r'[^一-龥a-zA-Z0-9_]', '', bundle_group_name)
+            clip_id = f"{clip_prefix}-{safe_group_name}-{idx}-{timestamp}"
             clip_filename = f"{clip_id}{ext}"
             clip_path = clips_dir / clip_filename
 
@@ -585,6 +599,10 @@ def import_materials(
 
             # 计算校验和
             clip_sha256 = hashlib.sha256(file_data).hexdigest()
+
+            # 读取结构类型和 main 子类型（才艺场景）
+            clip_struct_type = metadata.get("clip_struct_type", "main")
+            main_sub_type = metadata.get("main_sub_type", "special")
 
             # 构建 clip 元数据（包含 build_five_indexes 期望的 semantic 结构）
             clip_category = metadata.get("clipCategory", "opening")
@@ -613,6 +631,11 @@ def import_materials(
                 "out_seam": 0.4,
             }
 
+            # 确定 interruptible：opening/ending/music 固定不可打断；main 由前端指定
+            interruptible = metadata.get("interruptible", True)
+            if clip_struct_type in ("opening", "ending", "music"):
+                interruptible = False
+
             clip = {
                 "clip_id": clip_id,
                 # v2 契约用 media（bundle 目录内的相对路径），file 保留给旧读取方
@@ -625,22 +648,34 @@ def import_materials(
                 "action": action,
                 "trigger_phrases": trigger_phrases,
                 "has_variable_info": metadata.get("hasVariableInfo", False),
-                "interruptible": metadata.get("interruptible", True),
+                "interruptible": interruptible,
                 "in_pose": metadata.get("inPose", ""),
                 "out_pose": metadata.get("outPose", ""),
-                "dance_style": metadata.get("danceStyle", ""),
                 "product_id": product_id,
-                "bundle_group": bundle_group,
+                "bundle_group": bundle_group_name,
+                # 新增：结构类型和 main 子类型
+                "clip_type": clip_struct_type,
+                "main_sub_type": main_sub_type if clip_struct_type == "main" else None,
             }
             clips.append(clip)
 
         # 生成 manifest.json
+        # 判断是否支持 general overlay（才艺场景且有 main.general）
+        supports_general_overlay = any(
+            c.get("clip_type") == "main" and c.get("main_sub_type") == "general"
+            for c in clips
+        )
+        # bundle_group_code 已在前面计算（优先使用前端传入的，否则自动生成）
+
         manifest = {
             "schema_version": "2.0.0",
             "version": 2,
             "bundle_version": bundle_version,
             "scene": scene,
-            "bundle_group": bundle_group,
+            "bundle_group": bundle_group_name,      # 存中文名（如"音乐/伴奏"、"舞蹈/表演"）
+            "bundle_group_code": bundle_group_code,  # 存英文 code（如"music"、"dance"）
+            "supports_general_overlay": supports_general_overlay,
+            "interruptible": True,  # bundle 级别默认允许打断
             "created_at": wall_ms(),
             "clip_count": len(clips),
             "clips": clips,
@@ -681,7 +716,9 @@ def import_materials(
 
         all_bundles.append({
             "bundleVersion": bundle_version,
-            "bundleGroup": bundle_group,
+            "bundleGroup": bundle_group_name,    # 返回中文名
+            "bundleGroupCode": bundle_group_code,
+            "bundleGroupName": bundle_group_name,  # 显式返回名字
             "clips": [{"clipId": c["clip_id"],
                        "clipCategory": c.get("clip_category"),
                        "action": c.get("action"),

@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { MaterialFile, SceneImportConfig } from '../types';
 import { validateFileType, validateFileSize } from '../pages/materialImportConfig';
 
@@ -23,6 +23,11 @@ export function MaterialUploader({ config, onFilesChange, initialFiles = [] }: M
   const [dragActive, setDragActive] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // 同步文件变化到父组件 - 在渲染后异步执行，避免在 render 阶段更新父组件
+  useEffect(() => {
+    onFilesChange(files);
+  }, [files, onFilesChange]);
 
   /** 校验并添加文件 */
   const addFiles = useCallback(
@@ -75,11 +80,10 @@ export function MaterialUploader({ config, onFilesChange, initialFiles = [] }: M
 
       setFiles((prev) => {
         const combined = [...prev, ...validFiles].slice(0, config.maxTotalFiles);
-        onFilesChange(combined);
         return combined;
       });
     },
-    [config, onFilesChange]
+    [config]
   );
 
   /** 移除文件 */
@@ -88,26 +92,24 @@ export function MaterialUploader({ config, onFilesChange, initialFiles = [] }: M
       setFiles((prev) => {
         const file = prev.find((f) => f.id === id);
         if (file?.previewUrl) URL.revokeObjectURL(file.previewUrl);
-        const next = prev.filter((f) => f.id !== id);
-        onFilesChange(next);
-        return next;
+        return prev.filter((f) => f.id !== id);
       });
+
       setErrors((prev) => {
         const next = { ...prev };
         delete next[id];
         return next;
       });
     },
-    [onFilesChange]
+    []
   );
 
   /** 清空所有文件 */
   const clearFiles = useCallback(() => {
     files.forEach((f) => f.previewUrl && URL.revokeObjectURL(f.previewUrl));
     setFiles([]);
-    onFilesChange([]);
     setErrors({});
-  }, [files, onFilesChange]);
+  }, [files]);
 
   /** 触发文件选择 */
   const triggerFileSelect = useCallback(() => {

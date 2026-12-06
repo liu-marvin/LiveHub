@@ -724,6 +724,17 @@ th { color: var(--muted); font-weight: 600; }
   background: var(--bg);
   color: var(--text);
 }
+.group-code {
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--muted);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 2px 8px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
 .group-actions {
   display: flex;
   gap: 4px;
@@ -1048,3 +1059,248 @@ th { color: var(--muted); font-weight: 600; }
 
 /* 向导导航按钮 */
 .wizard-nav { justify-content: flex-end; padding-top: 8px; border-top: 1px solid var(--line); }
+
+/* ============ 元数据表单优化样式 ============ */
+
+/* 通用素材导入提示（自动导入到默认场景 general 分组） */
+.general-import-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 16px;
+  background: rgba(94, 234, 212, 0.08);
+  border: 1px solid rgba(94, 234, 212, 0.3);
+  border-radius: 10px;
+}
+.general-import-notice svg {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  color: var(--accent);
+  margin-top: 2px;
+}
+.general-import-notice strong {
+  display: block;
+  font-size: 13px;
+  color: var(--text);
+  margin-bottom: 4px;
+}
+.general-import-notice .hint {
+  margin: 0;
+  font-size: 12px;
+}
+
+/* 列表模式元数据表单 */
+.metadata-list-mode .form-header {
+  margin-bottom: 16px;
+}
+.metadata-list-mode .form-header h3 {
+  margin: 0 0 4px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.metadata-list-mode .form-header .hint {
+  margin: 0;
+}
+
+.file-metadata-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.file-metadata-card {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: linear-gradient(160deg, rgba(22,33,53,0.8), rgba(16,24,39,0.8));
+  overflow: hidden;
+}
+
+.file-metadata-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  background: linear-gradient(90deg, var(--surface), var(--bg));
+  border-bottom: 1px solid var(--line);
+}
+.file-index {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--bg);
+  font-weight: 600;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.file-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+.file-name {
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chip-type {
+  font-size: 10px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--accent-2);
+}
+.file-size {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.file-fields {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+}
+
+.file-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.file-field.required > .field-label .required {
+  color: var(--danger);
+}
+
+.field-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+}
+.field-hint-tooltip {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  cursor: help;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  font-size: 10px;
+}
+.field-hint-tooltip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.field-control {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.file-field select,
+.file-field input,
+.file-field textarea {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+  border-radius: 8px;
+  font-size: 13px;
+  outline: none;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+.file-field select:focus,
+.file-field input:focus,
+.file-field textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(94, 234, 212, 0.15);
+}
+.file-field select[disabled],
+.file-field input[disabled],
+.file-field textarea[disabled] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.file-field .hint {
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+.file-field .field-error {
+  margin: 0;
+  font-size: 11px;
+  color: var(--danger);
+}
+
+/* 列表模式下的 checkbox 样式优化 */
+.file-field .field-control .checkbox-label {
+  margin-top: 2px; /* 对齐其他控件的视觉基线 */
+}
+.file-field .field-control .checkbox-label input {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+.file-field .field-control .checkbox-label span {
+  font-size: 13px;
+  color: var(--text);
+  line-height: 1.4;
+}
+
+/* 才艺场景：仅视频文件提示 */
+.metadata-list-mode .metadata-empty {
+  padding: 32px 20px;
+  text-align: center;
+  color: var(--muted);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.metadata-list-mode .metadata-empty svg {
+  margin-bottom: 12px;
+  color: var(--line);
+}
+.metadata-list-mode .metadata-empty p {
+  margin: 0;
+  font-size: 13px;
+}
+
+/* 响应式调整 */
+@media (max-width: 768px) {
+  .file-fields {
+    padding: 12px;
+  }
+  .file-metadata-header {
+    padding: 10px 12px;
+  }
+  .general-target-selector {
+    padding: 12px;
+  }
+  .target-section {
+    margin-bottom: 12px;
+  }
+  .bundle-group-selector.inline .bundle-group-list {
+    grid-template-columns: 1fr;
+  }
+  .scene-selector.inline .scene-grid {
+    grid-template-columns: 1fr;
+  }
+}

@@ -1,10 +1,12 @@
 import { useState, useCallback, useMemo } from 'react';
 import type { MaterialFile, SceneImportConfig } from '../types';
+import { TALENT_BUNDLE_GROUPS } from '../pages/materialImportConfig';
 
 /** Bundle 分组配置 */
 export interface BundleGroup {
   id: string;
   name: string;
+  code: string;       // 英文 code，用于版本号命名
   description: string;
   fileIds: string[];  // 属于该分组的文件 ID
   color: string;      // UI 区分颜色
@@ -18,6 +20,40 @@ const BUNDLE_GROUP_COLORS = [
 /** 生成唯一 ID */
 function generateId(prefix: string = 'group') {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/** 根据名称生成 code（小写，下划线分隔，仅字母数字下划线） */
+function generateCodeFromName(name: string, existingCodes: string[] = []): string {
+  // 1. 优先匹配预设的才艺分组代码
+  const preset = TALENT_BUNDLE_GROUPS.find(g => g.name === name);
+  if (preset) return preset.code;
+
+  // 2. 尝试转换为英文 code（去除中文、特殊字符）
+  let code = name
+    .toLowerCase()
+    .replace(/[\s\/]+/g, '_')
+    .replace(/[^a-z0-9_]/g, '')
+    .substring(0, 32);
+
+  // 3. 如果生成的 code 为空或仅包含下划线，生成唯一回退代码
+  if (!code || /^_+$/.test(code)) {
+    let fallback = 'custom';
+    let counter = 1;
+    while (existingCodes.includes(`${fallback}_${counter}`)) {
+      counter++;
+    }
+    code = `${fallback}_${counter}`;
+  }
+
+  // 4. 确保不与现有 code 冲突
+  let finalCode = code;
+  let suffix = 1;
+  while (existingCodes.includes(finalCode)) {
+    finalCode = `${code}_${suffix}`;
+    suffix++;
+  }
+
+  return finalCode;
 }
 
 /** 默认分组名称生成器 */
@@ -81,9 +117,12 @@ export function BundleGroupManager({
   const handleAddGroup = useCallback(() => {
     if (disabled) return;
     const existingNames = groups.map((g) => g.name);
+    const existingCodes = groups.map((g) => g.code);
+    const name = generateDefaultName(existingNames, groups.length);
     const newGroup: BundleGroup = {
       id: generateId('group'),
-      name: generateDefaultName(existingNames, groups.length),
+      name,
+      code: generateCodeFromName(name, existingCodes),
       description: '',
       fileIds: [],
       color: BUNDLE_GROUP_COLORS[groups.length % BUNDLE_GROUP_COLORS.length],
@@ -100,10 +139,15 @@ export function BundleGroupManager({
     onGroupsChange(groups.filter((g) => g.id !== groupId));
   }, [groups, onGroupsChange, disabled]);
 
-  /** 更新分组名称 */
+  /** 更新分组名称（同时更新 code） */
   const handleNameChange = useCallback((groupId: string, name: string) => {
+    const trimmedName = name.trim();
+    // 计算其他分组的 code，排除当前正在编辑的分组
+    const otherCodes = groups.filter(g => g.id !== groupId).map(g => g.code);
     onGroupsChange(
-      groups.map((g) => (g.id === groupId ? { ...g, name: name.trim() || g.name } : g))
+      groups.map((g) =>
+        g.id === groupId ? { ...g, name: trimmedName || g.name, code: generateCodeFromName(trimmedName, otherCodes) || g.code } : g
+      )
     );
     setEditingGroupId(null);
   }, [groups, onGroupsChange]);
@@ -416,13 +460,18 @@ export function BundleGroupManager({
                     autoFocus
                   />
                 ) : (
-                  <h4
-                    className="group-name"
-                    onClick={() => handleStartEditName(group)}
-                    title="点击编辑名称"
-                  >
-                    {group.name || `分组 ${index + 1}`}
-                  </h4>
+                  <>
+                    <h4
+                      className="group-name"
+                      onClick={() => handleStartEditName(group)}
+                      title="点击编辑名称"
+                    >
+                      {group.name || `分组 ${index + 1}`}
+                    </h4>
+                    {group.code && (
+                      <span className="group-code" title="用于版本号命名">{group.code}</span>
+                    )}
+                  </>
                 )}
                 <div className="group-actions">
                   <button
