@@ -138,7 +138,11 @@ function dyhubText(ev: Record<string, unknown>): string {
 
 interface StreamResult {
   accepted?: boolean;
-  clip_id?: string;
+  clip_id?: string;           // 兼容旧 /api/stream/play
+  current_clip?: string;      // 新 /api/stream/start 返回
+  bundle_version?: string;    // 新 /api/stream/start 返回
+  phase?: string;             // 新 /api/stream/start 返回
+  streaming?: boolean;        // 新 /api/stream/start 返回
   source?: string;
   scene?: string;
   rtmp_endpoint_redacted?: string;
@@ -650,9 +654,10 @@ export function ConsoleB({
           const clip = frame.data['clip_id'];
           const eventId = frame.data['event_id'];
           const bundleVersion = frame.data['bundle_version'];
+          const reason = frame.data['reason']; // Ticket 04: reason 字段
           const clipIdValue = typeof clip === 'string' ? clip : '';
           if (clipIdValue) {
-            playClip(clipIdValue, 'event.play');
+            playClip(clipIdValue, typeof reason === 'string' ? reason : 'event.play');
             markScheduled(typeof eventId === 'string' ? eventId : '', clipIdValue);
             // 同步 bundle_version：后端切换 bundle 时会在 play 帧中带上新的 bundle_version
             if (typeof bundleVersion === 'string' && bundleVersion) {
@@ -660,6 +665,44 @@ export function ConsoleB({
             }
             return;
           }
+        }
+        if (frame.kind === 'status') {
+          // Ticket 08: status 帧镜像
+          const streaming = frame.data['streaming'];
+          const currentClip = frame.data['current_clip'];
+          const mediaCursorMs = frame.data['media_cursor_ms'];
+          const mediaState = frame.data['media_state'];
+          const bundleVersion = frame.data['bundle_version'];
+
+          if (streaming === true) {
+            followingObsRef.current = true;
+            // 如果当前预览的 clip 与 OBS 不同，同步切换
+            if (typeof currentClip === 'string' && currentClip && currentClip !== currentClipIdRef.current) {
+              playClip(currentClip, 'status.sync');
+            }
+            // 更新 obsClockRef 用于位置同步
+            if (typeof mediaCursorMs === 'number' && mediaCursorMs >= 0 && typeof currentClip === 'string') {
+              const stateStr = typeof mediaState === 'string' ? mediaState : 'OBS_MEDIA_STATE_PLAYING';
+              obsClockRef.current = {
+                clipId: currentClip,
+                position: mediaCursorMs / 1000,
+                receivedAt: performance.now(),
+                playing: stateStr === 'OBS_MEDIA_STATE_PLAYING',
+              };
+            }
+          } else if (streaming === false) {
+            followingObsRef.current = false;
+            obsClockRef.current = null;
+            // 推流停止：暂停当前视频
+            const video = videoRefs.current[activeSlotRef.current];
+            if (video && !video.paused) {
+              video.pause();
+            }
+          }
+          if (typeof bundleVersion === 'string' && bundleVersion) {
+            setCurrentBundleVersion(bundleVersion);
+          }
+          return;
         }
         const state = frame.data['state'];
         const message = frame.data['message'];
@@ -895,22 +938,16 @@ export function ConsoleB({
   };
 
   const startStream = async () => {
-    const target = (clipId || currentClipIdRef.current || '').trim();
-    if (!target) {
-      setError('请先选择切片再开始推流');
-      return;
-    }
     setBusy(true);
     setError('');
     try {
-      const result = await post<StreamResult>('/api/stream/play', {
-        clip_id: target,
-        request_id: `web-stream-play-${Date.now()}`,
+      const result = await post<StreamResult>('/api/stream/start', {
+        request_id: `web-stream-start-${Date.now()}`,
         room_id: dyhubRoom.trim() || undefined,
       });
-      appendLog({ type: 'stream.play', clip_id: target, message: JSON.stringify(result), at: Date.now() });
+      appendLog({ type: 'stream.start', message: JSON.stringify(result), at: Date.now() });
       if (result.accepted) {
-        setStream((prev) => prev ? { ...prev, mode: 'live', streaming: true, current_clip: target } : prev);
+        setStream((prev) => prev ? { ...prev, mode: 'live', streaming: true, current_clip: result.current_clip } : prev);
         if (result.dyhub) {
           appendLog({ type: 'dyhub.link', message: JSON.stringify(result.dyhub), at: Date.now() });
         }
