@@ -211,6 +211,14 @@ class StreamStopRequest(BaseModel):
     request_id: str | None = None
 
 
+class StreamForceNextRequest(BaseModel):
+    """强制下一 clip：注入 play_clip action 到当前 SceneController。"""
+    model_config = ConfigDict(extra="forbid")
+    clip_id: str
+    reason: str = "manual_override"
+    request_id: str | None = None
+
+
 class SceneSwitchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     scene: str
@@ -2585,6 +2593,32 @@ def create_app(state: BState | None = None) -> FastAPI:
         result = streamer.stop_streaming(request_id)
         _emit_status_frame(request, s)
         return envelope_ok(result, tid)
+
+    @app.post("/api/stream/force_next")
+    def post_stream_force_next(req: StreamForceNextRequest, request: Request) -> Any:
+        """强制下一 clip：注入 play_clip action 到当前 SceneController。
+
+        不绕过调度器，而是通过 action 系统统一切片切换。
+        """
+        tid = uuid.uuid4().hex
+        try:
+            assert_client_safe(req.model_dump())
+        except ValueError as exc:
+            return envelope_err(422, str(exc), tid)
+        s = st(request)
+        if s.scene_controller is None:
+            return envelope_err(400, "scene_controller not initialized", tid)
+        machine = s.scene_controller.get_current_machine()
+        if machine is None:
+            return envelope_err(400, "no active bundle machine", tid)
+        request_id = (req.request_id or tid).strip()
+        from .bundle_playback_state import ScheduleAction
+        machine.on_action(ScheduleAction(
+            type="play_clip",
+            clip_id=req.clip_id,
+            muted=True,
+        ))
+        return envelope_ok({"accepted": True, "action": "play_clip", "clip_id": req.clip_id}, tid)
 
     @app.post("/api/stream/play")
     def post_stream_play(req: StreamPlayRequest, request: Request) -> Any:
