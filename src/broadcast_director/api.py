@@ -2588,24 +2588,12 @@ def create_app(state: BState | None = None) -> FastAPI:
 
     @app.post("/api/stream/play")
     def post_stream_play(req: StreamPlayRequest, request: Request) -> Any:
-        tid = uuid.uuid4().hex
-        s = st(request)
-        clip_id = (req.clip_id or "").strip()
-        if not clip_id:
-            # 默认使用最近播放的片段，否则明确失败（fail-loud）。
-            row = s.conn.execute(
-                "SELECT clip_id FROM play_event ORDER BY play_seq DESC LIMIT 1").fetchone()
-            clip_id = str(row["clip_id"]) if row else ""
-        if not clip_id:
-            return envelope_err(400, "clip_id required (no play_event available)", tid)
-        result = streamer.play(clip_id, s.bundles_dir, s.active,
-                               req.request_id or tid)
-        if not result.get("accepted"):
-            return envelope_err(422, result.get("error", "stream rejected"), tid)
-        linked, reason = dyhub_bridge.register_stream_callback(req.room_id or "")
-        result = dict(result)
-        result["dyhub"] = {"registered": linked, "reason": reason}
-        return envelope_ok(result, tid)
+        """已废弃：请使用 POST /api/stream/start 代替。
+
+        旧行为：直接播放指定 clip 并启动推流（绕过 SceneController 调度）。
+        新架构：推流管道与调度器分离，使用 /api/stream/start + SceneController 自动续播。
+        """
+        return envelope_err(422, "deprecated: use POST /api/stream/start instead (streaming pipe redesign)", uuid.uuid4().hex)
 
     return app
 
