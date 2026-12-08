@@ -1246,6 +1246,42 @@ def create_app(state: BState | None = None) -> FastAPI:
         # 因此 bundle 导入/回滚无需重启应用即可生效。
         streamer.start_supervisor(state.bundles_dir, lambda: state.active)
 
+        # Ticket 05: status frame 1s cadence while streaming
+        _STATUS_TIMER_STOP = threading.Event()
+
+        def _status_cadence_loop() -> None:
+            """每秒发布 status 帧（仅当 streaming=true）。"""
+            while not _STATUS_TIMER_STOP.wait(1.0):
+                try:
+                    s = app.state.state
+                    if not s:
+                        continue
+                    snapshot = streamer.snapshot()
+                    if snapshot.get("streaming") is True:
+                        bundle_info = {}
+                        if s.scene_controller:
+                            bundle_info = s.scene_controller.get_bundle_state_info()
+                        hub = app.state.ws_hub
+                        hub.publish("status", {
+                            "streaming": snapshot.get("streaming"),
+                            "mode": snapshot.get("mode"),
+                            "current_clip": snapshot.get("current_clip"),
+                            "media_cursor_ms": snapshot.get("media_cursor_ms"),
+                            "media_state": snapshot.get("media_state"),
+                            "bundle_version": bundle_info.get("bundle_version"),
+                            "phase": bundle_info.get("phase"),
+                            "rtmp_endpoint_redacted": snapshot.get("rtmp_endpoint_redacted"),
+                            "started_at_ms": snapshot.get("started_at_ms"),
+                            "restart_count": snapshot.get("restart_count", 0),
+                        })
+                except Exception as exc:
+                    log.debug(f"status cadence error: {exc}")
+
+        _STATUS_CADENCE_THREAD = threading.Thread(
+            target=_status_cadence_loop, name="ws-status-cadence", daemon=True
+        )
+        _STATUS_CADENCE_THREAD.start()
+
         state.ready = True
         webhook_task = (
             asyncio.create_task(_ensure_dyhub_webhook())
@@ -1263,6 +1299,10 @@ def create_app(state: BState | None = None) -> FastAPI:
             state.ready = False
             streamer.stop_supervisor()
             streamer.stop()
+            # 清理 status cadence 线程
+            _STATUS_TIMER_STOP.set()
+            if _STATUS_CADENCE_THREAD.is_alive():
+                _STATUS_CADENCE_THREAD.join(timeout=1.0)
 
     # 回调函数定义（必须在 lifespan 之前定义，但在这里为了逻辑清晰放在 create_app 内部）
     def _on_play_clip_callback(clip_id: str, active: dict, request_id: str) -> None:

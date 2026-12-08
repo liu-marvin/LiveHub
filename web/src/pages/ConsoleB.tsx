@@ -14,16 +14,8 @@ import type {
   StatusB,
 } from '../types';
 import { Card, ErrorText, Stat } from '../components/ui';
-import {
-  enqueuePending,
-  outPose,
-  parsePlaybackFrame,
-  pickColdFieldClip,
-  pickTransitionClip,
-  shouldTriggerColdField,
-} from './playback';
+import { outPose, parsePlaybackFrame, isRecord } from './playback';
 
-const COLD_FIELD_TIMEOUT_MS = 45_000;
 const COMMON_CATEGORY_KEYS = new Set([
   'opening', 'interaction', 'transition', 'rhythm', 'fallback',
 ]);
@@ -34,6 +26,10 @@ function filterBySku(clips: PreviewClip[], sku: string): PreviewClip[] {
     !clip.product_id || clip.product_id === sku || COMMON_CATEGORY_KEYS.has(clip.clip_category ?? '')
   ));
 }
+
+// ===== 预览专用调度逻辑已移除（Ticket 06）=====
+// 预览现在是纯镜像模式：仅在收到 WebSocket play 帧时播放切片
+// 所有调度逻辑（冷场、转场、队列）已下沉至 B-core (System B)
 
 interface EventDecision {
   clips?: string[];
@@ -103,10 +99,6 @@ const FAILED_DECISIONS = new Set([
 
 function timelineKind(kind: string): string {
   return KIND_LABEL[kind] ?? kind;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function readString(value: unknown): string {
@@ -227,6 +219,14 @@ export function ConsoleB({
   const [dyhubRoomState, setDyhubRoomState] = useState('未知');
   const [dyhubWebhook, setDyhubWebhook] = useState('未注册');
   const [dyhubBusy, setDyhubBusy] = useState(false);
+  interface ColdSceneConfig {
+    weighted?: { weights: Record<string, number> };
+    fixed_sequence?: string[];
+  }
+
+  const [coldSceneStrategy, setColdSceneStrategy] = useState('round_robin');
+  const [coldSceneConfig, setColdSceneConfig] = useState<ColdSceneConfig>({});
+  const [coldSceneConfigBusy, setColdSceneConfigBusy] = useState(false);
   const [liveItems, setLiveItems] = useState<LiveInteractionItem[]>([]);
   const [liveState, setLiveState] = useState('未连接');
   const [liveNote, setLiveNote] = useState('');
@@ -238,12 +238,9 @@ export function ConsoleB({
   const videoRefs = useRef<[HTMLVideoElement | null, HTMLVideoElement | null]>([null, null]);
   const activeSlotRef = useRef(0);
   const switchTokenRef = useRef(0);
-  const queueRef = useRef<ReturnType<typeof enqueuePending>['queue']>([]);
   const clipsRef = useRef<PreviewClip[]>([]);
   const currentClipIdRef = useRef('');
   const currentSeqRef = useRef(0);
-  const lastDispatchAtRef = useRef<number>(Date.now());
-  const lastEventIdRef = useRef('');
   const safeRef = useRef(false);
   const followingObsRef = useRef(false);
   const obsClockRef = useRef<{
@@ -257,7 +254,7 @@ export function ConsoleB({
   const seenLiveIdsRef = useRef<Set<string>>(new Set());
   const auditSyncFailedRef = useRef(false);
   const auditCursorRef = useRef(0);
-  // 预加载相关状态
+  // 预加载相关状态（仅预加载，不自动播放）
   const preloadClipIdRef = useRef<string>('');
   const preloadSeqRef = useRef(0);
 
@@ -380,11 +377,13 @@ export function ConsoleB({
       if (old && previousSlot !== activeSlotRef.current) old.pause();
 
       // 播放提交后，立即预加载下一片段（实现真正的双缓冲）
+      // 后端已推送下一个 play 帧，前端只需在本地预加载以备不时之需
       const current = clipsRef.current.find((clip) => clip.clip_id === nextClipId);
-      const next = pickTransitionClip(
-        clipsRef.current, nextClipId, Math.random, current ? outPose(current) : '',
-      );
-      if (next) preloadNextClip(next);
+      const next = current ? outPose(current) : '';
+      if (next) {
+        const nextClip = clipsRef.current.find((c) => c.in_pose === next || c.semantic?.in_pose === next);
+        if (nextClip) preloadNextClip(nextClip.clip_id);
+      }
     };
 
     // 如果预加载的就是当前要播放的，直接使用预加载的 video（无需重新 load）
@@ -405,50 +404,16 @@ export function ConsoleB({
     return true;
   }, [appendLog, preloadNextClip, syncObsPosition]);
 
-  const advancePlayback = useCallback(() => {
-    const pending = queueRef.current.shift();
-    if (pending) {
-      playClip(pending.clipId, pending.reason);
-      return;
-    }
-    const current = clipsRef.current.find((clip) => clip.clip_id === currentClipIdRef.current);
-    const next = pickTransitionClip(
-      clipsRef.current, currentClipIdRef.current, Math.random, current ? outPose(current) : '',
-    );
-    if (next) {
-      // 先预加载，playClip 内部会在 commit 后再次预加载下一片
-      playClip(next, 'transition');
-    }
-  }, [playClip]);
-
   const handleEnded = useCallback((slot: number) => {
     if (slot !== activeSlotRef.current) return;
     setLiveItems((current) => current.map((item) => (
       item.status === 'playing' ? { ...item, status: 'played' as const } : item
     )));
-    if (!followingObsRef.current) advancePlayback();
-  }, [advancePlayback]);
+    // 纯镜像模式：clip 结束不自动续播，等待后端 play 帧
+    // OBS 跟随模式由 followObs 轮询同步
+  }, []);
 
-  const enqueuePlay = useCallback((item: { clipId: string; reason: string; eventId?: string }) => {
-    if (!item.clipId || safeRef.current) return;
-    if (item.eventId) {
-      if (item.eventId === lastEventIdRef.current) return;
-      lastEventIdRef.current = item.eventId;
-    }
-    lastDispatchAtRef.current = Date.now();
-    // Scheduler acceptance is not confirmation that OBS played this clip.
-    if (followingObsRef.current) return;
-    if (!currentClipIdRef.current) {
-      playClip(item.clipId, item.reason);
-      return;
-    }
-    const result = enqueuePending(queueRef.current, item);
-    queueRef.current = result.queue;
-    if (result.dropped) {
-      appendLog({ type: 'queue.dropped', clip_id: result.dropped.clipId, at: Date.now() });
-    }
-    appendLog({ type: `${item.reason}.queued`, clip_id: item.clipId, at: Date.now() });
-  }, [appendLog, playClip]);
+  const [currentBundleVersion, setCurrentBundleVersion] = useState<string>('');
 
   const refresh = useCallback(async () => {
     try {
@@ -460,11 +425,13 @@ export function ConsoleB({
       setStatus(nextStatus);
       setStream(nextStream);
 
-      // 当前激活的 bundle version（用于过滤预览 clips）
-      const currentBundleVersion = nextStatus?.bundle_state?.bundle_version ?? nextIndex.bundle_version;
+      // 从 status 获取当前激活的 bundle version
+      const bundleVersion = nextStatus?.bundle_state?.bundle_version ?? nextIndex.bundle_version;
+      if (bundleVersion) setCurrentBundleVersion(bundleVersion);
 
+      // 预览 clips：不过滤 bundle_version，显示场景下所有 bundle 的 clips
       const availableClips = sceneConfiguredRef.current
-        ? nextIndex.clips.filter((clip) => clip.available && (!currentBundleVersion || clip.bundle_version === currentBundleVersion))
+        ? nextIndex.clips.filter((clip) => clip.available)
         : [];
       allClipsRef.current = availableClips;
       const visibleClips = filterBySku(availableClips, skuFilterRef.current);
@@ -497,11 +464,12 @@ export function ConsoleB({
           pendingObsClipRef.current = '';
           if (wasFollowing) {
             const current = videoRefs.current[activeSlotRef.current];
-            if (current?.ended) advancePlayback();
+            if (current?.ended) {
+              // 后端已停止推流，前端仅清理状态
+            }
           }
           return;
         }
-        queueRef.current = [];
         const clipId = snapshot.current_clip?.trim() ?? '';
         const cursor = snapshot.media_cursor_ms;
         const state = snapshot.media_state;
@@ -535,7 +503,7 @@ export function ConsoleB({
       alive = false;
       window.clearInterval(timer);
     };
-  }, [advancePlayback, playClip, syncObsPosition]);
+  }, [playClip, syncObsPosition]);
 
   useEffect(() => {
     skuFilterRef.current = skuFilter;
@@ -569,6 +537,42 @@ export function ConsoleB({
       setDyhubRoomState('dyhub 不可用');
     }
   }, [dyhubRoom]);
+
+  const refreshColdSceneConfig = useCallback(async () => {
+    if (!currentScene) return;
+    try {
+      const catalog = await get<SceneCatalog>('/api/scenes');
+      const scene = catalog.scenes.find((s) => s.key === currentScene);
+      if (scene) {
+        setColdSceneStrategy(scene.cold_scene_strategy ?? 'round_robin');
+        setColdSceneConfig((scene.cold_scene_config as ColdSceneConfig) ?? {});
+      }
+    } catch {
+      // ignore
+    }
+  }, [currentScene]);
+
+  const updateColdSceneConfig = async () => {
+    if (!currentScene || coldSceneConfigBusy) return;
+    setColdSceneConfigBusy(true);
+    setError('');
+    try {
+      await fetch(`/api/scene/${encodeURIComponent(currentScene)}/config`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cold_scene_strategy: coldSceneStrategy,
+          cold_scene_config: coldSceneConfig,
+        }),
+      });
+      await refreshColdSceneConfig();
+      appendLog({ type: 'cold_scene_config.updated', message: JSON.stringify({ strategy: coldSceneStrategy, config: coldSceneConfig }), at: Date.now() });
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setColdSceneConfigBusy(false);
+    }
+  };
 
   useEffect(() => {
     void refreshDyhub();
@@ -632,6 +636,7 @@ export function ConsoleB({
         if (alive) setError(caught instanceof ApiError ? caught.message : String(caught));
       }
       if (alive) await refresh();
+      if (alive) await refreshColdSceneConfig();
     };
     void bootstrap();
     const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
@@ -644,14 +649,15 @@ export function ConsoleB({
         if (frame.kind === 'play') {
           const clip = frame.data['clip_id'];
           const eventId = frame.data['event_id'];
+          const bundleVersion = frame.data['bundle_version'];
           const clipIdValue = typeof clip === 'string' ? clip : '';
           if (clipIdValue) {
-            enqueuePlay({
-              clipId: clipIdValue,
-              reason: 'event.play',
-              eventId: typeof eventId === 'string' ? eventId : undefined,
-            });
+            playClip(clipIdValue, 'event.play');
             markScheduled(typeof eventId === 'string' ? eventId : '', clipIdValue);
+            // 同步 bundle_version：后端切换 bundle 时会在 play 帧中带上新的 bundle_version
+            if (typeof bundleVersion === 'string' && bundleVersion) {
+              setCurrentBundleVersion(bundleVersion);
+            }
             return;
           }
         }
@@ -670,7 +676,7 @@ export function ConsoleB({
       alive = false;
       disconnect();
     };
-  }, [appendLog, enqueuePlay, markScheduled, refresh]);
+  }, [appendLog, playClip, markScheduled, refresh]);
 
   useEffect(() => {
     const token = roomToken(liveRoom);
@@ -804,18 +810,6 @@ export function ConsoleB({
     };
   }, [appendLog]);
 
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      if (safeRef.current || followingObsRef.current) return;
-      if (!shouldTriggerColdField(lastDispatchAtRef.current, Date.now(), COLD_FIELD_TIMEOUT_MS)) return;
-      const next = pickColdFieldClip(clipsRef.current, currentClipIdRef.current);
-      if (!next) return;
-      enqueuePlay({ clipId: next, reason: 'coldfield' });
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [enqueuePlay]);
-
-
   const switchScene = async (target: SceneInfo) => {
     if (target.key === currentScene || switchingScene) return;
     setSwitchingScene(true);
@@ -823,7 +817,6 @@ export function ConsoleB({
     try {
       const result = await post<SceneSwitchResult>('/api/scene/switch', { scene: target.key });
       sceneConfiguredRef.current = result.configured;
-      queueRef.current = [];
       switchTokenRef.current += 1;
       // 重置预加载状态
       preloadClipIdRef.current = '';
@@ -849,6 +842,7 @@ export function ConsoleB({
       setEventText(first?.text ?? '');
       setEventKind(first?.key ?? 'chat');
       await refresh();
+      await refreshColdSceneConfig();
       const clip = clipsRef.current[0];
       if (result.configured && clip) playClip(clip.clip_id, 'scene.switch');
       const versions = result.bundle_versions?.length ? result.bundle_versions.join(', ') : (result.primary_bundle_version ?? '未配置资源');
@@ -890,7 +884,7 @@ export function ConsoleB({
       }
       const clips = decision?.clips ?? [];
       if ((decision?.played ?? 0) > 0 && clips.length > 0) {
-        enqueuePlay({ clipId: clips[0], reason: 'event.play', eventId: payload.event_id });
+        playClip(clips[0], 'event.play');
       }
       await refresh();
     } catch (caught) {
@@ -1038,7 +1032,8 @@ export function ConsoleB({
                 const versions = scene?.bundle_versions?.length
                   ? scene.bundle_versions.join(', ')
                   : (scene?.primary_bundle_version ?? '未配置');
-                return `当前资源：${versions} · 事件预设 ${presets.length} 条`;
+                const activeBundle = currentBundleVersion ? ` · 当前激活: ${currentBundleVersion}` : '';
+                return `当前资源：${versions} · 事件预设 ${presets.length} 条${activeBundle}`;
               })()
             : '正在加载场景…'}
           {switchingScene ? ' · 切换中…' : ''}
@@ -1046,31 +1041,86 @@ export function ConsoleB({
         <ErrorText message={error} />
       </section>
 
+      {currentScene && (
+        <section className="card" style={{ marginBottom: 18 }}>
+          <h2>冷场策略配置</h2>
+          <div className="field">
+            <label htmlFor="cold-scene-strategy">冷场策略</label>
+            <select
+              id="cold-scene-strategy"
+              value={coldSceneStrategy}
+              onChange={(e) => setColdSceneStrategy(e.target.value)}
+              disabled={coldSceneConfigBusy}
+            >
+              <option value="round_robin">轮询</option>
+              <option value="weighted">加权随机</option>
+              <option value="fixed_sequence">固定序列</option>
+              <option value="disabled">禁用</option>
+            </select>
+          </div>
+          {coldSceneStrategy === 'weighted' && (
+            <div className="field">
+              <label htmlFor="cold-scene-weights">权重配置 (JSON)</label>
+              <textarea
+                id="cold-scene-weights"
+                value={JSON.stringify(coldSceneConfig.weighted?.weights ?? {}, null, 2)}
+                onChange={(e) => {
+                  try {
+                    const weights = JSON.parse(e.target.value);
+                    setColdSceneConfig({ ...coldSceneConfig, weighted: { weights } });
+                  } catch {
+                    // ignore invalid JSON
+                  }
+                }}
+                disabled={coldSceneConfigBusy}
+                rows={4}
+                style={{ fontFamily: 'monospace', fontSize: '12px' }}
+              />
+              <p className="hint">格式: {"{"}"bundle_group_name": weight, ...{"}"}</p>
+            </div>
+          )}
+          {coldSceneStrategy === 'fixed_sequence' && (
+            <div className="field">
+              <label htmlFor="cold-scene-sequence">固定序列 (JSON)</label>
+              <textarea
+                id="cold-scene-sequence"
+                value={JSON.stringify(coldSceneConfig.fixed_sequence ?? [], null, 2)}
+                onChange={(e) => {
+                  try {
+                    const sequence = JSON.parse(e.target.value);
+                    setColdSceneConfig({ ...coldSceneConfig, fixed_sequence: sequence });
+                  } catch {
+                    // ignore invalid JSON
+                  }
+                }}
+                disabled={coldSceneConfigBusy}
+                rows={3}
+                style={{ fontFamily: 'monospace', fontSize: '12px' }}
+              />
+              <p className="hint">格式: ["bundle_group_name1", "bundle_group_name2", ...]</p>
+            </div>
+          )}
+          <div className="actions">
+            <button
+              className="btn primary"
+              type="button"
+              disabled={coldSceneConfigBusy}
+              onClick={() => void updateColdSceneConfig()}
+            >
+              {coldSceneConfigBusy ? '保存中…' : '保存配置'}
+            </button>
+          </div>
+          <p className="hint">
+            轮询：按 bundle_groups 顺序轮流切换；加权随机：根据配置权重随机选择；固定序列：按预设顺序切换；禁用：不自动切换。
+          </p>
+        </section>
+      )}
+
       <section className="grid cols-3" style={{ marginBottom: 18 }}>
         <Card title="合规状态"><Stat label="state" value={status?.compliance_state ?? '—'} /></Card>
         <Card title="播出事件"><Stat label="play_event" value={status?.play_events ?? 0} /></Card>
         <Card title="AI 标识"><Stat label="ai_label" value={status?.env === 'LIVE' ? 'LIVE' : 'always-on'} /></Card>
       </section>
-
-      {status?.bundle_state && (
-        <section className="grid cols-4" style={{ marginBottom: 18 }}>
-          <Card title="Bundle 组">
-            <Stat label="group" value={status.bundle_state.bundle_group ?? '—'} />
-            <Stat label="code" value={status.bundle_state.bundle_group_code ?? '—'} />
-          </Card>
-          <Card title="Bundle 版本">
-            <Stat label="version" value={status.bundle_state.bundle_version ?? '—'} />
-          </Card>
-          <Card title="状态机相位">
-            <Stat label="phase" value={status.bundle_state.phase ?? '—'} />
-            <Stat label="interruptible" value={status.bundle_state.is_interruptible ? '是' : '否'} />
-          </Card>
-          <Card title="当前切片">
-            <Stat label="clip_id" value={status.bundle_state.current_clip_id ?? '—'} />
-            <Stat label="music" value={status.bundle_state.music_clip_id ?? '—'} />
-          </Card>
-        </section>
-      )}
 
       <div className="grid cols-2">
         <div className="grid">
@@ -1090,8 +1140,6 @@ export function ConsoleB({
             <select id="clip-select" value={clipId} onChange={(e) => {
               const value = e.target.value;
               if (!value) return;
-              queueRef.current = [];
-              lastDispatchAtRef.current = Date.now();
               playClip(value, 'manual');
             }}>
               {index?.clips.map((clip) => (
@@ -1122,7 +1170,7 @@ export function ConsoleB({
               onEnded={() => handleEnded(1)}
             />
           </div>
-          <p className="hint">{index?.bundle_version ?? '无 ACTIVE 资源包'} · Range 206 · 零上游调用 · A/B 淡入衔接</p>
+          <p className="hint">{currentBundleVersion || index?.bundle_version || '无 ACTIVE 资源包'} · Range 206 · 零上游调用 · A/B 淡入衔接</p>
         </Card>
 
         <Card title="事件时间线" badge={`${visibleItems.length} / ${liveItems.length} 条`}>
