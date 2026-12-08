@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict
 import infra.db as db
 from infra.monitor import probe
 from infra.timebase import wall_ms
-from shared_core.dispatch_index import IndexError_, build_five_indexes
+from shared_core.dispatch_index import IndexError_, build_five_indexes as build_five_indexes_core
 from shared_core.policy_config import assert_client_safe, server_snapshot
 from shared_core.policy_config import get as policy_get
 from shared_core.ref_data_registry import load_registry
@@ -197,6 +197,20 @@ class StreamPlayRequest(BaseModel):
     room_id: str | None = None
 
 
+class StreamStartRequest(BaseModel):
+    """纯管道启动：可选 clip_id 强制首片（注入 play_clip action）。"""
+    model_config = ConfigDict(extra="forbid")
+    clip_id: str | None = None
+    request_id: str | None = None
+    room_id: str | None = None
+
+
+class StreamStopRequest(BaseModel):
+    """纯管道停止：只关 OBS 推流，不动调度器。"""
+    model_config = ConfigDict(extra="forbid")
+    request_id: str | None = None
+
+
 class SceneSwitchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     scene: str
@@ -204,6 +218,13 @@ class SceneSwitchRequest(BaseModel):
     # 不指定时：首次进入场景用第一个可用 bundle；再次切换同场景保持当前 bundle
     bundle_group: str | None = None
     bundle_version: str | None = None
+
+
+class SceneConfigUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cold_scene_strategy: str | None = None  # round_robin | weighted | fixed_sequence | disabled
+    cold_scene_config: dict | None = None
+    # cold_scene_trigger_ms 在 bundle manifest 中配置，不在场景配置中
 
 
 class MaterialMetadata(BaseModel):
@@ -770,6 +791,8 @@ def _scan_general_bundles(bundles_dir: Path) -> list[str]:
     """
     root = Path(bundles_dir)
     general_versions: list[str] = []
+    if not root.exists():
+        return general_versions
     for entry in root.iterdir():
         if entry.is_dir() and entry.name.startswith("v-general-"):
             manifest = entry / "manifest.json"
@@ -835,7 +858,7 @@ def _build_bundle_indexes(bundles_dir: Path, versions: list[str],
                 "clip_count": len(clips),
                 "clips": clips,
             }
-            result[version] = build_five_indexes(merged_manifest, taxonomy)
+            result[version] = build_five_indexes_core(merged_manifest, taxonomy)
         except (OSError, ValueError, IndexError_):
             continue
     return result
@@ -925,6 +948,58 @@ async def _ensure_dyhub_webhook() -> None:
         await asyncio.sleep(2)
 
 
+def _ensure_scheduler_active(s: BState) -> tuple[str | None, str]:
+    """确保 SceneController 处于 MAIN_LOOP 阶段。
+
+    若无 current_machine 或 phase=IDLE，则调用 enter_initial_bundle()。
+    返回 (current_clip_id, bundle_version)。
+    幂等：已激活时直接返回当前 clip。
+    """
+    if s.scene_controller is None:
+        raise ValueError("scene_controller not initialized")
+
+    current_machine = s.scene_controller.get_current_machine()
+    if current_machine is None:
+        log.info("_ensure_scheduler_active: no current machine, entering initial bundle")
+        s.scene_controller.enter_initial_bundle()
+        current_machine = s.scene_controller.get_current_machine()
+
+    if current_machine is None:
+        raise ValueError("scene_controller has no available bundles")
+
+    # 再次检查 phase（enter_initial_bundle 后应为 MAIN_LOOP）
+    phase_value = getattr(current_machine.phase, "value", str(current_machine.phase))
+    if phase_value == "idle":
+        log.info("_ensure_scheduler_active: phase=idle, re-entering initial bundle")
+        s.scene_controller.enter_initial_bundle()
+
+    # 当前 clip 由 streamer._RUNTIME 维护（OBS 实际播放位置）
+    current_clip = streamer._RUNTIME.current_clip or ""
+    bundle_version = current_machine.manifest.bundle_version
+    return (current_clip or None, bundle_version)
+
+
+def _emit_status_frame(request: Request, s: BState) -> None:
+    """发布 status WebSocket 帧：streaming + current_clip + bundle_version + phase。"""
+    hub: WsHub = request.app.state.ws_hub
+    snapshot = streamer.snapshot()
+    bundle_info = {}
+    if s.scene_controller:
+        bundle_info = s.scene_controller.get_bundle_state_info()
+    hub.publish("status", {
+        "streaming": snapshot.get("streaming"),
+        "mode": snapshot.get("mode"),
+        "current_clip": snapshot.get("current_clip"),
+        "media_cursor_ms": snapshot.get("media_cursor_ms"),
+        "media_state": snapshot.get("media_state"),
+        "bundle_version": bundle_info.get("bundle_version"),
+        "phase": bundle_info.get("phase"),
+        "rtmp_endpoint_redacted": snapshot.get("rtmp_endpoint_redacted"),
+        "started_at_ms": snapshot.get("started_at_ms"),
+        "restart_count": snapshot.get("restart_count", 0),
+    })
+
+
 def create_app(state: BState | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -964,12 +1039,102 @@ def create_app(state: BState | None = None) -> FastAPI:
                         state.current_bundle_version = version
                         log.info(f"SceneController: bundle activated -> {version}, updated current_bundle_version")
 
+                    def _on_action_callback(action) -> None:
+                        """SceneController 动作回调：处理各种 ScheduleAction 类型"""
+                        s = app.state.state
+                        try:
+                            action_type = action.type
+                            collector = getattr(s, '_action_collector', None)
+
+                            # 推导 reason：opening 阶段 = opening，ending 阶段 = ending，
+                            # main_loop 阶段 = main_loop（默认）
+                            machine = s.scene_controller.get_current_machine() if s.scene_controller else None
+                            phase_val = getattr(machine.phase, "value", "main_loop") if machine else "main_loop"
+                            if action_type == "queue_ending":
+                                default_reason = "ending"
+                            elif action_type == "play_music":
+                                default_reason = "music"
+                            elif phase_val == "opening":
+                                default_reason = "opening"
+                            elif phase_val == "ending":
+                                default_reason = "ending"
+                            else:
+                                default_reason = "main_loop"
+                            req_id = getattr(action, 'request_id', None) or f"auto-{wall_ms()}"
+
+                            def _publish_play(clip_id: str) -> None:
+                                hub = app.state.ws_hub
+                                current_bundle_version = (state.active or {}).get("bundle_version")
+                                hub.publish("play", {
+                                    "clip_id": clip_id,
+                                    "room_id": "default",
+                                    "event_id": req_id,
+                                    "bundle_version": current_bundle_version,
+                                    "reason": default_reason,
+                                })
+
+                            if action_type == "play_clip":
+                                result = streamer.switch_clip(
+                                    action.clip_id, s.bundles_dir, state.active, req_id,
+                                    muted=action.muted,
+                                    is_music=action.is_music if hasattr(action, 'is_music') else False,
+                                )
+                                if collector is not None:
+                                    collector.append(action.clip_id)
+                                if result.get("accepted"):
+                                    _publish_play(action.clip_id)
+                            elif action_type == "play_music":
+                                result = streamer.play_music_clip(
+                                    action.clip_id, s.bundles_dir, state.active, req_id,
+                                    loop=action.loop if hasattr(action, 'loop') else False,
+                                    fade_in=action.fade_in if hasattr(action, 'fade_in') else False,
+                                )
+                                if collector is not None:
+                                    collector.append(action.clip_id)
+                                if result.get("accepted"):
+                                    _publish_play(action.clip_id)
+                            elif action_type == "duck_music":
+                                result = streamer.duck_music()
+                            elif action_type == "restore_music":
+                                result = streamer.restore_music()
+                            elif action_type == "queue_ending":
+                                result = streamer.switch_clip(
+                                    action.clip_id, s.bundles_dir, state.active, req_id,
+                                    muted=True,
+                                )
+                                if collector is not None:
+                                    collector.append(action.clip_id)
+                                if result.get("accepted"):
+                                    _publish_play(action.clip_id)
+                            elif action_type == "obs_transition":
+                                # OBS 转场效果由 switch_bundle 内部处理
+                                log.info(f"OBS transition: {action.transition}")
+                                result = {"accepted": True}
+                            elif action_type == "switch_bundle":
+                                # 执行 bundle 切换：ending 已由 queue_ending 动作处理，直接激活新 bundle
+                                log.info(f"Switch bundle to: {action.target_bundle}")
+                                if state.scene_controller:
+                                    result = state.scene_controller.switch_to_bundle(
+                                        action.target_bundle,
+                                        skip_ending=True  # ending 已通过 queue_ending 排队播放
+                                    )
+                                else:
+                                    result = {"accepted": False, "error": "scene_controller not initialized"}
+                            else:
+                                log.warning(f"Unknown action type: {action_type}")
+                                return
+
+                            if hasattr(result, 'get') and not result.get("accepted"):
+                                log.warning(f"Action {action_type} failed: {result.get('error')}")
+                        except Exception as exc:
+                            log.error(f"Error executing action {action.type}: {exc}")
+
                     state.scene_controller = SceneController(
                         scene_key=state.scene,
                         bundles_dir=state.bundles_dir,
                         bundle_groups=bundle_groups,
                         active_getter=lambda: state.active,
-                        on_play_clip=_on_play_clip_callback,
+                        on_action=_on_action_callback,
                         on_music_end=_on_music_end_callback,
                         on_scene_switch=_on_scene_switch_callback,
                         on_bundle_activated=_on_bundle_activated,
@@ -1031,17 +1196,55 @@ def create_app(state: BState | None = None) -> FastAPI:
                 raise ValueError("rank_config escapes config dir")
             state.rank = rank_service.load_config(resolved)
         streamer.reset_runtime()
-        # P0/D3：后台重连守护进程。每次 tick 读取 s.active，
-        # 因此 bundle 导入/回滚无需重启应用即可生效。
-        streamer.start_supervisor(state.bundles_dir, lambda: state.active)
 
-        # 注册 clip 结束回调：连接 streamer.watch_media 到 BundleStateMachine.on_clip_ended
+        # 先注册 hook，再启动 supervisor —— 避免早期轮询漏掉结束事件
+        # 注册 clip 结束回调：连接 streamer.watch_media 到 BundlePlaybackState
         if state.scene_controller:
             def _clip_ended_hook(clip_id: str) -> None:
                 current_machine = state.scene_controller.get_current_machine()
                 if current_machine:
+                    # 1. 原有逻辑：处理 ending/music 结束
                     current_machine.on_clip_ended(clip_id)
+                    # 2. 关键：触发续播条件
+                    #    - 条件 A: MAIN_LOOP 阶段且非 ending/music clip（正常调度流程）
+                    #    - 条件 B: OBS 正在推流（手动开始推流/任何方式启动的推流，clip 结束都应续播）
+                    try:
+                        phase = getattr(current_machine, 'phase', None)
+                        ending_id = getattr(current_machine, 'ending_clip_id', None)
+                        music_id = getattr(current_machine, 'music_clip_id', None)
+                        in_main_loop = (phase is not None and phase.value == 'main_loop'
+                                        and clip_id != ending_id and clip_id != music_id)
+
+                        # 检查 OBS 是否正在推流
+                        obs_streaming = False
+                        try:
+                            obs_streaming = streamer._obs_streaming() is True
+                        except Exception:
+                            pass
+
+                        if in_main_loop or obs_streaming:
+                            current_machine.on_main_clip_ended()
+                    except Exception:
+                        # 兜底：兼容旧架构字段名
+                        if hasattr(current_machine, 'main_clip_ids') and clip_id in current_machine.main_clip_ids:
+                            current_machine.on_main_clip_ended()
             streamer.set_clip_ended_hook(_clip_ended_hook)
+
+            # 注册 clip 切换回调：watch_media 切换成功后发布 play 帧给前端（双重保险）
+            def _clip_switch_hook(clip_id: str) -> None:
+                hub = app.state.ws_hub
+                current_bundle_version = (state.active or {}).get("bundle_version")
+                hub.publish("play", {
+                    "clip_id": clip_id,
+                    "room_id": "default",
+                    "event_id": f"auto-{wall_ms()}",
+                    "bundle_version": current_bundle_version,
+                })
+            streamer.set_clip_switch_hook(_clip_switch_hook)
+
+        # P0/D3：后台重连守护进程。每次 tick 读取 s.active，
+        # 因此 bundle 导入/回滚无需重启应用即可生效。
+        streamer.start_supervisor(state.bundles_dir, lambda: state.active)
 
         state.ready = True
         webhook_task = (
@@ -1095,14 +1298,10 @@ def create_app(state: BState | None = None) -> FastAPI:
         log.info(f"Scene switch complete from {from_version}")
 
     def _on_cold_scene_switch(next_version: str) -> bool:
-        """冷场切换回调：执行 bundle 切换（播放 ending → 激活新 bundle）"""
-        s = app.state.state
-        if not s.scene_controller:
-            return False
-
-        # 由 SceneController 处理完整的切换流程：ending → 激活新 bundle
-        # skip_ending=False 表示需要播放 ending clip 进行平滑过渡
-        return s.scene_controller.switch_to_bundle(next_version, skip_ending=False)
+        """冷场切换回调：冷场触发时，bundle 切换已通过 request_switch -> switch_bundle action 处理
+        此回调仅返回 True 表示已触发，实际切换由 _on_action_callback 处理 switch_bundle action"""
+        log.info(f"Cold scene switch triggered for: {next_version}")
+        return True
 
     app = FastAPI(title="broadcast-director B / V2.0", version="2.0.0",
                   lifespan=lifespan)
@@ -1176,6 +1375,31 @@ def create_app(state: BState | None = None) -> FastAPI:
         bundle_state_info = {}
         if s.scene_controller:
             bundle_state_info = s.scene_controller.get_bundle_state_info()
+        elif s.active:
+            # 兼容：未初始化 SceneController 时，从 active bundle 构建基本状态
+            active_version = (s.active or {}).get("bundle_version")
+            if active_version:
+                try:
+                    manifest_path = s.bundles_dir / active_version / "manifest.json"
+                    if manifest_path.exists():
+                        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                        bundle_state_info = {
+                            "bundle_version": active_version,
+                            "bundle_group": manifest.get("bundle_group", "unknown"),
+                            "bundle_group_code": manifest.get("bundle_group_code", "unknown"),
+                            "phase": "idle",
+                            "current_clip_id": None,
+                            "music_clip_id": None,
+                            "has_main_general": False,
+                            "is_interruptible": manifest.get("interruptible", True),
+                            "cold_scene_strategy": manifest.get("cold_scene_strategy", "round_robin"),
+                            "cold_scene_triggered": False,
+                            "cold_scene_trigger_ms": manifest.get("cold_scene_trigger_ms", 5000),
+                            "music_remaining_ms": 0,
+                            "music_duration_ms": 0,
+                        }
+                except (OSError, ValueError):
+                    pass
 
         data = {
             "env": snapshot["env"],
@@ -1239,11 +1463,13 @@ def create_app(state: BState | None = None) -> FastAPI:
         ).fetchall()]
         cooldown = _cooldown_map(s.conn, room_id)
 
-        # 若索引快照尚未加载，则惰性重建。
+        # 若索引快照尚未加载，则惰性重建（使用新的 _build_bundle_indexes）。
         if not s.indexes and s.active:
             try:
-                s.indexes = selector.load_indexes(
-                    s.bundles_dir / str(s.active["bundle_version"]), _taxonomy(s))
+                version = str(s.active["bundle_version"])
+                s.bundle_indexes = _build_bundle_indexes(s.bundles_dir, [version], _taxonomy(s))
+                if version in s.bundle_indexes:
+                    s.indexes = s.bundle_indexes[version]
             except (OSError, ValueError, IndexError_):
                 pass
         # 同时确保 bundle_indexes 已加载（首次进入场景时）
@@ -1360,9 +1586,11 @@ def create_app(state: BState | None = None) -> FastAPI:
                             "clips": [], "played": 0,
                             "realism": {"reason": realism_decision.reason}}
 
+            # 提取 intent（在函数开头提取，供后续使用）
+            intent = _event_value(evt, "intent")
+
             # 记录互动事件（用于冷场检测）
             if s.interaction_tracker:
-                intent = _event_value(evt, "intent")
                 user_hash = evt.user_hash or ""
                 # 只有特定 intent 才记录为互动
                 interaction_intents = {"gift_thanks", "follow_thanks", "user_enter", "user_like", "user_gift", "user_share", "user_follow"}
@@ -1372,7 +1600,6 @@ def create_app(state: BState | None = None) -> FastAPI:
             # 检查是否为 General Audio 触发事件
             general_audio_triggered = False
             if s.general_audio_manager:
-                intent = _event_value(evt, "intent")
                 # 映射 intent 到 General Audio trigger_type
                 intent_to_trigger = {
                     "user_enter": "user_enter",
@@ -1394,176 +1621,88 @@ def create_app(state: BState | None = None) -> FastAPI:
                         trigger_type, event_data, s.active, f"ga-{evt.dedup_id}"
                     )
 
-            # 如果 General Audio 已处理，不再进行视频切片选择（除非三层兜底 Layer 1 选择了 main.general）
-            if general_audio_triggered:
-                # Layer 2: 无 main.general 时，仅播放音频，不切视频
-                # Layer 1: 有 main.general 且当前 clip 可打断时，会在下方逻辑中处理
-                pass
-
-            # 调度隔离：严格使用当前激活的 bundle，不跨 bundle 混排
-            # Bundle 切换仅由状态机内部触发（冷场/显式场景切换），不在事件调度中自动切换
-            bundle_indexes = s.bundle_indexes or {}
-            if not bundle_indexes:
-                # 兼容旧数据：回退到 merged indexes
-                bundle_indexes = {"merged": s.indexes} if s.indexes else {}
-
-            current_version = s.current_bundle_version
-            # 始终使用当前 bundle 的索引，不自动切换 bundle
-            selected_version = current_version
-            if selected_version not in bundle_indexes:
-                # 当前 bundle 不在索引中（如刚启动），使用第一个可用的 bundle
-                selected_version = next(iter(bundle_indexes), None)
-                if selected_version:
-                    s.current_bundle_version = selected_version
-                    if s.scene_controller:
-                        s.scene_controller.switch_to_bundle(selected_version)
-
-            selected_indexes = bundle_indexes.get(selected_version, {})
-
-            # 三层兜底策略判断
-            # 获取当前 bundle 的状态机上下文
-            current_machine = s.scene_controller.get_current_machine() if s.scene_controller else None
-            has_main_general = current_machine.has_main_general() if current_machine else False
-            is_interruptible = current_machine.is_bundle_interruptible() if current_machine else True
-            current_clip_playing = current_machine.context.current_clip_id if current_machine else None
-
-            # Layer 1 判断：当前 clip 可打断 + 有 main.general
-            # Layer 2 判断：当前 clip 不可打断 / 无 main.general
-            # Layer 3 判断：当前 clip 自然结束（current_clip_playing 为空或不在 recent 中）
-            is_layer1 = False
-            is_layer2 = False
-            is_layer3 = False
-
-            if intent in ("gift_thanks", "follow_thanks", "user_enter", "user_like", "user_gift", "user_share", "user_follow"):
-                # 这些 intent 触发三层兜底
-                if current_clip_playing and current_clip_playing in recent:
-                    # 当前有 clip 正在播放
-                    if is_interruptible and has_main_general:
-                        is_layer1 = True
-                    else:
-                        is_layer2 = True
-                else:
-                    # 当前 clip 自然结束（不在 recent 中）
-                    is_layer3 = True
-
+            # 使用新架构：SceneController 处理事件
+            # 初始化 action collector 以收集播放的 clip_id
+            s._action_collector = []
             try:
-                picks, unmatched_reason = selector.pick_composed_with_reason(
-                    evt, selected_indexes, cooldown, recent)
-            except IndexError_ as exc:
-                # 整包拒绝必须留 audit：否则前端 dyhub 事件永远停在待调度。
-                _record_rejected(evt, str(exc))
-                return {"status": "rejected", "reason": str(exc), "clips": [],
-                        "played": 0, "selection": "whole_bundle_rejected", "overlay": overlay}
+                # 1. 处理用户事件：关键词匹配 bundle.keywords，触发 bundle 切换
+                if s.scene_controller:
+                    event_dict = {
+                        "text": str(req.text or ""),
+                        "intent": intent,
+                        "kind": str(req.kind or ""),
+                        "user_hash": evt.user_hash or "",
+                        "value": float(evt.value),
+                    }
+                    all_machines = s.scene_controller.get_all_machines()
+                    s.scene_controller.handle_user_event(event_dict, all_machines)
 
-            # 三层兜底：根据层级调整 picks
-            if is_layer1:
-                # Layer 1: 当前 clip 可打断 + 有 main.general
-                # 优先选择 main.general (ack role) clips
-                main_general_clips = current_machine.get_main_general_clips() if current_machine else []
-                if main_general_clips:
-                    # 将 main.general clips 移到前面
-                    general_picks = [c for c in picks if c in main_general_clips]
-                    other_picks = [c for c in picks if c not in main_general_clips]
-                    picks = general_picks + other_picks
-                    # 触发音乐鸭降（已在 GeneralAudioManager 中处理，这里确保执行）
-                    if s.general_audio_manager and not general_audio_triggered:
-                        streamer.duck_music(120)
-            elif is_layer2:
-                # Layer 2: 当前 clip 不可打断 / 无 main.general
-                # 不切视频，仅播放 General Audio（已在上面处理）
-                # 这里清空 picks，避免切换视频
-                if not has_main_general:
-                    picks = []
-            elif is_layer3:
-                # Layer 3: 当前 clip 自然结束
-                # 插入 main.general (若有) + 音乐鸭降 + General Audio
-                main_general_clips = current_machine.get_main_general_clips() if current_machine else []
-                if main_general_clips:
-                    general_picks = [c for c in picks if c in main_general_clips]
-                    other_picks = [c for c in picks if c not in main_general_clips]
-                    picks = general_picks + other_picks
-                    if s.general_audio_manager and not general_audio_triggered:
-                        streamer.duck_music(120)
+                    # 2. 处理全局事件：General Audio（鸭降+播放音频+恢复）
+                    # GeneralAudioManager 已经处理了，这里不再重复调用
+                    # 但为了兼容性，如果 General Audio 被触发，也通过 SceneController 处理
+                    if general_audio_triggered and trigger_type:
+                        s.scene_controller.handle_global_event(trigger_type)
 
-            if rank_clips:
-                picks = rank_clips + [c for c in picks if c not in rank_clips]
-            if not picks:
-                _record_unmatched(evt, unmatched_reason)
-                return {"status": "unmatched", "reason": unmatched_reason,
+                    # 3. 检查冷场触发
+                    s.scene_controller.check_cold_scene()
+
+                # 等待 action callback 执行完成（同步调用）
+                played_clips = s._action_collector
+            finally:
+                # 清理 collector
+                s._action_collector = []
+
+            # 如果没有播放任何 clip，记录 unmatched
+            if not played_clips:
+                _record_unmatched(evt, "no clip selected by new architecture")
+                return {"status": "unmatched", "reason": "no clip selected",
                         "clips": [], "played": 0, "overlay": overlay,
                         "product_id": getattr(evt, "product_id", None),
                         "trigger_phrase": getattr(evt, "trigger_phrase", None)}
 
-            # P3：规则命中作为候选（按优先级排序）暴露，
-            # 并在选择器挑选之后交错插入；它们绝不绕过上方的
-            # 整个 bundle 拒绝门禁。
-            rule_hits: list[str] = []
-            if s.rules is not None:
-                rule_hits = [m.clip_id for m in s.rules.match({
-                    "kind": str(req.kind or ""), "text": str(req.text or ""),
-                    "value": float(evt.value),
-                })]
-                ordered = [c for c in rule_hits if c in picks]
-                picks = ordered + [c for c in picks if c not in ordered]
-
-            # 当 realism 提出组合片段时，限制到配置的上限
-            # （默认 1，保持冻结的“每事件一行”不变量）。
-            play_max = 1
-            if realism_decision is not None and realism_decision.clip_ids:
-                proposed = [c for c in realism_decision.clip_ids if c in picks]
-                picks = proposed + [c for c in picks if c not in proposed]
-                play_max = max(1, int(policy_get("realism_max_clips", 1, s.policy)))
+            # 为每个播放的 clip 落库 play_event
             played = 0
-            for cid in picks[:play_max]:    # 受 switch() 中的切换预算约束
+            for cid in played_clips:
                 try:
-                    prepared = scheduler.prepare(cid, selected_indexes)
-                    receipt = scheduler.switch(prepared, "composed")
-                    if not receipt.accepted:
-                        # 切换预算拒绝时既不发 play 帧也不排队：必须留审计，
-                        # 否则这条事件在前端永远停在待调度。
-                        _record_throttled(evt, receipt.detail)
-                        return {"status": "throttled", "reason": receipt.detail,
-                                "clips": picks[:played], "played": played, "overlay": overlay}
+                    # 使用 scheduler.prepare/switch 进行预算检查和落库
+                    # 需要找到 clip 所属的 indexes
+                    clip_indexes = None
+                    if s.bundle_indexes:
+                        for version, idx in s.bundle_indexes.items():
+                            if cid in idx.get("by_clip_id", {}):
+                                clip_indexes = idx
+                                break
+                    if clip_indexes is None and s.indexes:
+                        clip_indexes = s.indexes
 
-                    # 先落库 play_event、发 WS，再尝试同步 OBS 媒体源。
-                    # OBS 未配置或切源失败不阻断本地派发，只记录 last_error。
+                    if clip_indexes:
+                        prepared = scheduler.prepare(cid, clip_indexes)
+                        receipt = scheduler.switch(prepared, "composed")
+                        if not receipt.accepted:
+                            _record_throttled(evt, receipt.detail)
+                            return {"status": "throttled", "reason": receipt.detail,
+                                    "clips": played_clips[:played], "played": played, "overlay": overlay}
+
                     scheduler.record_play(s.conn, room_id, cid,
-                                          prepared.ai_label_state, 0,
-                                          evt.occurred_at_ms)
+                                          0, 0, evt.occurred_at_ms)  # ai_label_state=0, delay=0
                     played += 1
+                    # 发布播放帧，包含当前激活的 bundle_version（用于前端同步 bundle 切换）
+                    current_bundle_version = (s.active or {}).get("bundle_version")
                     request.app.state.ws_hub.publish("play", {
                         "clip_id": cid, "room_id": room_id,
                         "event_id": evt.dedup_id, "played": played,
+                        "bundle_version": current_bundle_version,
                     })
-
-                    # 尝试同步 OBS 媒体源；失败不改变本地派发结果
-                    # 根据 clip_type 确定音频参数
-                    clip_audio_config = streamer._get_clip_audio_config(s.bundles_dir, s.active, cid)
-                    is_music = clip_audio_config.get("is_music", False) or clip_audio_config.get("clip_type") == "music"
-                    muted = clip_audio_config.get("muted", True)
-                    try:
-                        obs_result = streamer.switch_clip(
-                            cid, s.bundles_dir, s.active, evt.dedup_id,
-                            muted=muted, is_music=is_music)
-                        if not obs_result.get("accepted"):
-                            # OBS 未配置或切源失败：记录错误，不阻断流程
-                            streamer.set_last_error(f"OBS switch failed: {obs_result.get('error')}")
-                    except Exception as exc:
-                        streamer.set_last_error(f"OBS switch error: {exc}")
-
                 except Exception as exc:
                     _record_degraded(evt, str(exc))
                     return {"status": "degraded", "reason": str(exc),
-                            "clips": picks, "played": played}
-            result = {"status": "accepted", "clips": picks, "played": played,
-                      "queued": len(picks), "room_id": room_id,
-                      "rule_hits": rule_hits, "overlay": overlay,
-                      "fallback_layer": "layer1" if is_layer1 else ("layer2" if is_layer2 else ("layer3" if is_layer3 else "none"))}
-            if rank_detail:
-                result["rank"] = rank_detail
+                            "clips": played_clips, "played": played}
+
+            result = {"status": "accepted", "clips": played_clips, "played": played,
+                      "queued": len(played_clips), "room_id": room_id,
+                      "rule_hits": [], "overlay": overlay,
+                      "fallback_layer": "new_architecture"}
             if realism_decision is not None:
-                # delay_ms 只上报、不休眠：同步端点不得跨计时器
-                # 持有 SQLite 连接（线程安全）。
                 result["realism"] = {
                     "reason": realism_decision.reason,
                     "delay_ms": realism_decision.delay_ms,
@@ -1663,8 +1802,19 @@ def create_app(state: BState | None = None) -> FastAPI:
         s.active = bundle_importer.read_active(s.bundles_dir)
         try:
             target = (s.active or {}).get("bundle_version")
-            if target:
-                s.indexes = selector.load_indexes(s.bundles_dir / str(target), _taxonomy(s))
+            if target and s.scene_controller:
+                # 重新构建 bundle_indexes
+                catalog = request.app.state.scene_catalog
+                matched = catalog.find_by_bundle(target)
+                if matched and matched.configured:
+                    available, _ = _available_scene_versions(s.bundles_dir, list(matched.bundle_versions))
+                    general_versions = _scan_general_bundles(s.bundles_dir)
+                    all_available = available + general_versions
+                    if all_available:
+                        s.bundle_indexes = _build_bundle_indexes(s.bundles_dir, all_available, _taxonomy(s))
+                        # 兼容旧代码：同时加载当前 bundle 的 indexes 到 state.indexes
+                        if target in s.bundle_indexes:
+                            s.indexes = s.bundle_indexes[target]
         except (OSError, ValueError, IndexError_):
             pass
         return envelope_ok(result, tid)
@@ -1833,21 +1983,15 @@ def create_app(state: BState | None = None) -> FastAPI:
 
             # 构建元数据字段
             category_options = [{"value": k, "label": CATEGORY_LABELS.get(k, k)} for k in categories]
-            # 才艺场景触发关键词可选，其他场景必填
-            trigger_phrases_required = scene.key != "talent"
             metadata_fields = [
                 {"key": "clipCategory", "label": "切片环节", "type": "select",
                  "required": True, "options": category_options, "placeholder": "请选择切片环节"},
-                {"key": "triggerPhrases", "label": "触发关键词", "type": "textarea",
-                 "required": trigger_phrases_required,
-                 "placeholder": TRIGGER_PLACEHOLDERS.get(scene.key, "换行或逗号分隔，最多 50 条"),
-                 "hint": "换行或逗号分隔，最多 50 条；前端会自动去重去空" + ("；可选填" if scene.key == "talent" else "")},
             ]
 
-            # 才艺场景特有：素材结构类型 和 正片子类型
+            # 才艺场景特有：素材结构类型
             if scene.key == "talent":
                 metadata_fields.extend([
-                    {"key": "clip_struct_type", "label": "素材结构类型（必填）", "type": "select",
+                    {"key": "clip_struct_type", "label": "素材结构类型", "type": "select",
                      "required": True,
                      "options": [
                          {"value": "opening", "label": "开场视频（静音，不参与调度）"},
@@ -1857,52 +2001,15 @@ def create_app(state: BState | None = None) -> FastAPI:
                      ],
                      "placeholder": "请选择素材结构类型",
                      "hint": "定义素材在 Bundle 中的结构角色：开场/正片/退场为视频静音；音乐为音频有声"},
-                    {"key": "main_sub_type", "label": "正片子类型", "type": "select",
-                     "required": False,
-                     "options": [
-                         {"value": "special", "label": "专用素材（舞蹈、乐器等，必填）"},
-                         {"value": "general", "label": "通用互动（鞠躬、合十、比心等，可选）"},
-                     ],
-                     "placeholder": "仅 clip_struct_type=main 时必填",
-                     "hint": "main.special 为必填，main.general 为可选",
-                     "showWhen": {"clip_struct_type": ["main"]}},
-                    {"key": "action", "label": "策略动作", "type": "select",
-                     "required": True,
-                     "options": [
-                         {"value": "sing", "label": "唱歌"},
-                         {"value": "dance", "label": "跳舞"},
-                         {"value": "instrument", "label": "乐器演奏"},
-                         {"value": "costume_change", "label": "换装"},
-                         {"value": "encore", "label": "返场/再来一遍"},
-                         {"value": "intro", "label": "自我介绍/开场白"},
-                         {"value": "interaction", "label": "互动/游戏"},
-                         {"value": "special_skill", "label": "特殊才艺"},
-                     ],
-                     "placeholder": "请选择策略动作",
-                     "hint": "选择该素材的表演动作类型"},
-                    {"key": "intent", "label": "调度意图", "type": "select",
-                     "required": True,
-                     "options": [
-                         {"value": "greeting", "label": "问候/开场"},
-                         {"value": "feature", "label": "功能/展示"},
-                         {"value": "thanks", "label": "感谢/收尾"},
-                         {"value": "repeat", "label": "重复/再来"},
-                         {"value": "general", "label": "通用/闲聊"},
-                     ],
-                     "placeholder": "请选择调度意图",
-                     "hint": "对应事件预设的 intent，决定该切片响应哪类事件"},
-                    {"key": "role", "label": "角色池", "type": "select",
-                     "required": True,
-                     "options": [
-                         {"value": "ack", "label": "应答"},
-                         {"value": "core", "label": "核心"},
-                         {"value": "tail", "label": "收尾"},
-                         {"value": "repeat", "label": "重复段"},
-                         {"value": "single", "label": "单片段"},
-                     ],
-                     "placeholder": "请选择角色池",
-                     "hint": "决定切片在调度序列中的位置：ack→core→tail→repeat→single"},
                 ])
+            else:
+                # 其他场景：触发关键词（必填）
+                metadata_fields.append({
+                    "key": "triggerPhrases", "label": "触发关键词", "type": "textarea",
+                    "required": True,
+                    "placeholder": TRIGGER_PLACEHOLDERS.get(scene.key, "换行或逗号分隔，最多 50 条"),
+                    "hint": "换行或逗号分隔，最多 50 条；前端会自动去重去空",
+                })
 
             # 电商显示衔接姿势
             if scene.key == "ecommerce":
@@ -1970,6 +2077,30 @@ def create_app(state: BState | None = None) -> FastAPI:
                 })
 
             
+            # Bundle 级字段（仅才艺场景需要：关键词、冷场景触发阈值）
+            bundle_fields = []
+            if scene.key == "talent":
+                bundle_fields = [
+                    {
+                        "key": "bundle_keywords",
+                        "label": "Bundle 关键词（逗号分隔，用于冷场景触发）",
+                        "type": "text",
+                        "required": True,
+                        "placeholder": "例如: 欢迎,开场,互动,才艺,退场",
+                        "hint": "输入逗号分隔的关键词，用于生成 manifest 中的 keywords 字段",
+                    },
+                    {
+                        "key": "cold_scene_trigger_ms",
+                        "label": "冷场景触发阈值（毫秒）",
+                        "type": "number",
+                        "required": True,
+                        "placeholder": "5000",
+                        "hint": "音乐剩余时长小于等于此值时触发冷场景切换，默认 5000ms (5秒)",
+                        "min": 1000,
+                        "max": 300000,
+                    },
+                ]
+
             scenes.append({
                 "key": scene.key,
                 "label": scene.label,
@@ -1981,8 +2112,10 @@ def create_app(state: BState | None = None) -> FastAPI:
                 "fileTypes": file_types,
                 "maxTotalFiles": 20 if scene.key != "matrix" else 50,
                 "metadataFields": metadata_fields,
+                "bundleFields": bundle_fields,
                 "supportsBatchApply": scene.key != "talent",
                 "requiresBundleGroup": scene.key == "talent",
+                "videoOnlyMetadata": scene.key == "talent",
                 "bundle_groups": [{"name": g.name, "bundle_version": g.bundle_version} for g in scene.bundle_groups] if scene.bundle_groups else [],
             })
 
@@ -2189,12 +2322,91 @@ def create_app(state: BState | None = None) -> FastAPI:
                 state.current_bundle_version = version
                 log.info(f"SceneController: bundle activated -> {version}, updated current_bundle_version")
 
+            def _on_action_callback(action) -> None:
+                """SceneController 动作回调：处理各种 ScheduleAction 类型"""
+                s = app.state.state
+                try:
+                    action_type = action.type
+                    machine = s.scene_controller.get_current_machine() if s.scene_controller else None
+                    phase_val = getattr(machine.phase, "value", "main_loop") if machine else "main_loop"
+                    if action_type == "queue_ending":
+                        default_reason = "ending"
+                    elif action_type == "play_music":
+                        default_reason = "music"
+                    elif phase_val == "opening":
+                        default_reason = "opening"
+                    elif phase_val == "ending":
+                        default_reason = "ending"
+                    else:
+                        default_reason = "main_loop"
+                    req_id = getattr(action, 'request_id', None) or f"auto-{wall_ms()}"
+
+                    def _publish_play(clip_id: str) -> None:
+                        hub = app.state.ws_hub
+                        current_bundle_version = (state.active or {}).get("bundle_version")
+                        hub.publish("play", {
+                            "clip_id": clip_id,
+                            "room_id": "default",
+                            "event_id": req_id,
+                            "bundle_version": current_bundle_version,
+                            "reason": default_reason,
+                        })
+
+                    if action_type == "play_clip":
+                        result = streamer.switch_clip(
+                            action.clip_id, s.bundles_dir, state.active, req_id,
+                            muted=action.muted,
+                            is_music=action.is_music if hasattr(action, 'is_music') else False,
+                        )
+                        if result.get("accepted"):
+                            _publish_play(action.clip_id)
+                    elif action_type == "play_music":
+                        result = streamer.play_music_clip(
+                            action.clip_id, s.bundles_dir, state.active, req_id,
+                            loop=action.loop if hasattr(action, 'loop') else False,
+                            fade_in=action.fade_in if hasattr(action, 'fade_in') else False,
+                        )
+                        if result.get("accepted"):
+                            _publish_play(action.clip_id)
+                    elif action_type == "duck_music":
+                        result = streamer.duck_music()
+                    elif action_type == "restore_music":
+                        result = streamer.restore_music()
+                    elif action_type == "queue_ending":
+                        result = streamer.switch_clip(
+                            action.clip_id, s.bundles_dir, state.active, req_id,
+                            muted=True,
+                        )
+                        if result.get("accepted"):
+                            _publish_play(action.clip_id)
+                    elif action_type == "obs_transition":
+                        log.info(f"OBS transition: {action.transition}")
+                        result = {"accepted": True}
+                    elif action_type == "switch_bundle":
+                        # 执行 bundle 切换：ending 已由 queue_ending 动作处理，直接激活新 bundle
+                        log.info(f"Switch bundle to: {action.target_bundle}")
+                        if state.scene_controller:
+                            result = state.scene_controller.switch_to_bundle(
+                                action.target_bundle,
+                                skip_ending=True  # ending 已通过 queue_ending 排队播放
+                            )
+                        else:
+                            result = {"accepted": False, "error": "scene_controller not initialized"}
+                    else:
+                        log.warning(f"Unknown action type: {action_type}")
+                        return
+
+                    if hasattr(result, 'get') and not result.get("accepted"):
+                        log.warning(f"Action {action_type} failed: {result.get('error')}")
+                except Exception as exc:
+                    log.error(f"Error executing action {action.type}: {exc}")
+
             state.scene_controller = SceneController(
                 scene_key=state.scene,
                 bundles_dir=state.bundles_dir,
                 bundle_groups=bundle_groups,
                 active_getter=lambda: state.active,
-                on_play_clip=_on_play_clip_callback,
+                on_action=_on_action_callback,
                 on_music_end=_on_music_end_callback,
                 on_scene_switch=_on_scene_switch_callback,
                 on_bundle_activated=_on_bundle_activated,
@@ -2208,6 +2420,50 @@ def create_app(state: BState | None = None) -> FastAPI:
         if missing:
             result["missing_bundle_versions"] = missing
         return envelope_ok(result, tid)
+
+    @app.patch("/api/scene/{scene_key}/config")
+    def patch_scene_config(scene_key: str, req: SceneConfigUpdateRequest, request: Request) -> Any:
+        """更新场景配置（冷场策略等）"""
+        tid = uuid.uuid4().hex
+        s = st(request)
+        catalog: scene_registry.SceneCatalog = request.app.state.scene_catalog
+        try:
+            scene = catalog.get(scene_key.strip())
+        except KeyError as exc:
+            return envelope_err(422, str(exc), tid)
+
+        config_dir = Path(str(policy_get("config_dir", "config", s.policy)))
+        path = config_dir / "scenes.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+
+        scenes = data.get("scenes", [])
+        for scene_data in scenes:
+            if scene_data.get("key") == scene_key:
+                if req.cold_scene_strategy is not None:
+                    valid_strategies = {"round_robin", "weighted", "fixed_sequence", "disabled"}
+                    if req.cold_scene_strategy not in valid_strategies:
+                        return envelope_err(422, f"invalid cold_scene_strategy: must be one of {valid_strategies}", tid)
+                    scene_data["cold_scene_strategy"] = req.cold_scene_strategy
+                if req.cold_scene_config is not None:
+                    scene_data["cold_scene_config"] = req.cold_scene_config
+                break
+        else:
+            return envelope_err(422, f"scene not found: {scene_key}", tid)
+
+        # 原子写回
+        tmp = path.with_name(f".{path.name}.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+
+        # 重新加载目录
+        request.app.state.scene_catalog = scene_registry.load_catalog(config_dir)
+
+        # 如果是当前场景，更新运行时的 ColdSceneEngine
+        if s.scene == scene_key and s.cold_scene_engine:
+            s.cold_scene_engine.strategy = req.cold_scene_strategy or s.cold_scene_engine.strategy
+            s.cold_scene_engine.strategy_config = req.cold_scene_config or s.cold_scene_engine.strategy_config
+
+        return envelope_ok({"scene": scene_key, "cold_scene_strategy": req.cold_scene_strategy, "cold_scene_config": req.cold_scene_config}, tid)
 
     # ---- 运行时模式 + RTMP 流控制（增量能力） -------
     @app.get("/api/mode")
@@ -2231,9 +2487,64 @@ def create_app(state: BState | None = None) -> FastAPI:
     def get_stream_status() -> Any:
         return envelope_ok(streamer.snapshot(), uuid.uuid4().hex)
 
+    @app.post("/api/stream/start")
+    def post_stream_start(req: StreamStartRequest, request: Request) -> Any:
+        """纯管道启动：确保 SceneController 在 MAIN_LOOP → 打开 OBS 推流管道。
+
+        不选片、不决定下一 clip——调度权完全交给 SceneController。
+        clip_id 可选，用于强制首片（注入 play_clip action 到当前 machine）。
+        """
+        tid = uuid.uuid4().hex
+        try:
+            assert_client_safe(req.model_dump())
+        except ValueError as exc:
+            return envelope_err(422, str(exc), tid)
+        s = st(request)
+        request_id = (req.request_id or tid).strip()
+        try:
+            # 1. 确保调度器激活（可能触发 enter_initial_bundle → play opening+music）
+            current_clip_id, bundle_version = _ensure_scheduler_active(s)
+        except ValueError as exc:
+            return envelope_err(400, str(exc), tid)
+
+        # 2. 可选：强制首片
+        if req.clip_id and req.clip_id.strip():
+            forced_clip = req.clip_id.strip()
+            machine = s.scene_controller.get_current_machine()
+            if machine is not None:
+                from .bundle_playback_state import ScheduleAction
+                machine.on_action(ScheduleAction(
+                    type="play_clip",
+                    clip_id=forced_clip,
+                    muted=True,
+                ))
+            current_clip_id = forced_clip
+
+        # 3. 打开推流管道
+        result = streamer.start_streaming(
+            current_clip_id, s.bundles_dir, s.active, request_id,
+        )
+        if not result.get("accepted"):
+            return envelope_err(422, result.get("error", "stream rejected"), tid)
+
+        # 4. 发布 status 帧（streaming=true）
+        _emit_status_frame(request, s)
+
+        # 5. 注册 DyHub webhook（沿用旧行为）
+        linked, reason = dyhub_bridge.register_stream_callback(req.room_id or "")
+        result = dict(result)
+        result["dyhub"] = {"registered": linked, "reason": reason}
+        return envelope_ok(result, tid)
+
     @app.post("/api/stream/stop")
-    def post_stream_stop() -> Any:
-        return envelope_ok(streamer.stop(), uuid.uuid4().hex)
+    def post_stream_stop(req: StreamStopRequest, request: Request) -> Any:
+        """纯管道停止：关闭 OBS 推流，保留 SceneController 状态。"""
+        tid = uuid.uuid4().hex
+        s = st(request)
+        request_id = (req.request_id or tid).strip()
+        result = streamer.stop_streaming(request_id)
+        _emit_status_frame(request, s)
+        return envelope_ok(result, tid)
 
     @app.post("/api/stream/play")
     def post_stream_play(req: StreamPlayRequest, request: Request) -> Any:
