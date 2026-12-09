@@ -72,6 +72,12 @@ export interface BundleStateInfo {
   music_clip_id: string | null;
   has_main_general: boolean;
   is_interruptible: boolean;
+  // 冷场相关状态
+  cold_scene_strategy: string; // 'round_robin' | 'weighted' | 'fixed_sequence' | 'disabled'
+  cold_scene_triggered: boolean;
+  cold_scene_trigger_ms: number;
+  music_remaining_ms: number;
+  music_duration_ms: number;
 }
 
 export interface StatusB {
@@ -91,11 +97,15 @@ export interface StatusB {
 export interface ModeSnapshot {
   mode: Mode;
   streaming: boolean | null;
+  obs_pipe_enabled?: boolean;
+  compliance_state?: string;
+  phase?: string;
+  bundle_version?: string | null;
   current_clip?: string;
   media_cursor_ms?: number | null;
   media_state?: string | null;
   last_error?: string;
-  rtmp_endpoint_redacted?: string;
+  rtmp_endpoint_redacted?: string | null;
   restart_count?: number;
 }
 
@@ -185,6 +195,11 @@ export interface AlertRow {
 export interface PreviewClip {
   clip_id: string;
   bundle_version?: string;
+  clip_type?: string;
+  clip_phase?: string;
+  duration_ms?: number;
+  mime_type?: string;
+  url?: string;
   semantic?: {
     intent?: string;
     role?: string;
@@ -246,6 +261,8 @@ export interface SceneInfo {
   event_library: string | null;
   configured: boolean;
   events: SceneEventPreset[];
+  cold_scene_strategy?: string;            // round_robin | weighted | fixed_sequence | disabled
+  cold_scene_config?: Record<string, unknown>;
 }
 
 export interface SceneCatalog {
@@ -321,6 +338,9 @@ export interface MaterialImportRequest {
     fileSize: number;
     fileData: string;
     metadata: MaterialMetadata;
+    bundleGroup?: string;
+    bundleGroupCode?: string;
+    bundleGroupName?: string;
   }>;
   requestId: string;
 }
@@ -331,3 +351,114 @@ export interface MaterialImportResponse {
   bundles?: Array<{ bundleVersion: string; bundleGroup?: string; bundleGroupCode?: string; clips: Array<{ clipId: string; clipCategory?: string; action?: string; fileName: string }> }>;
   errors?: Array<{ fileName: string; error: string }>;
 }
+
+/** ===== WebSocket 双轨纯镜像协议类型 ===== */
+export interface WsStatusVideo {
+  bundle_version: string;
+  clip_id: string;
+  clip_type?: string;
+  url?: string;
+  cursor_ms: number;
+  duration_ms: number;
+  paused?: boolean;
+}
+
+export interface WsStatusAudio {
+  bgm_clip_id: string | null;
+  bundle_version: string | null;
+  url: string | null;
+  audio_cursor_ms: number;
+  duration_ms: number;
+  duck_db: number;
+  bgm_ended: boolean;
+  general_audio_event?: string | null;
+  general_audio_url?: string | null;
+}
+
+export interface WsStatusData {
+  ready?: boolean;
+  streaming: boolean | null;
+  obs_pipe_enabled?: boolean;
+  mode: Mode;
+  scene?: string;
+  bundle_version?: string | null;
+  phase?: string;
+  compliance_state?: string;
+  current_clip?: string;
+  media_cursor_ms?: number | null;
+  media_state?: string | null;
+  bgm_clip_id?: string | null;
+  audio_cursor_ms?: number | null;
+  video?: WsStatusVideo | null;
+  audio?: WsStatusAudio | null;
+  rtmp_endpoint_redacted?: string | null;
+  started_at_ms?: number | null;
+  restart_count?: number;
+  last_error?: string;
+  seq?: number;
+}
+
+export interface WsVideoPlayData {
+  bundle_version?: string;
+  clip_id: string;
+  clip_type?: string;
+  url?: string;
+  cursor_ms: number;
+  duration_ms?: number;
+  muted?: boolean;
+  reason?: string;
+  event_id?: string;
+  seq?: number;
+}
+
+export interface WsAudioPlayData {
+  bundle_version?: string;
+  clip_id: string;
+  url?: string;
+  audio_cursor_ms: number;
+  duration_ms?: number;
+  loop?: boolean;
+  fade_in?: boolean;
+  duck_db: number;
+  reason?: string;
+  event_id?: string;
+  seq?: number;
+}
+
+export interface WsAudioDuckData {
+  target?: string;
+  duck_db: number;
+  fade_ms?: number;
+  seq?: number;
+}
+
+export interface WsGeneralAudioData {
+  event_type: string;
+  url: string;
+  duration_ms?: number;
+  duck_db: number;
+  event_id?: string;
+  seq?: number;
+}
+
+export interface WsAlertData {
+  kind?: string;
+  request_id?: string;
+  error?: string;
+  message?: string;
+  state?: string;
+  latency_ms?: number;
+  action_type?: string;
+  clip_id?: string;
+}
+
+export type WsMessage =
+  | { kind: 'status'; data: WsStatusData; ts?: number }
+  | { kind: 'video_play'; data: WsVideoPlayData; ts?: number }
+  | { kind: 'play'; data: WsVideoPlayData; ts?: number }
+  | { kind: 'audio_play'; data: WsAudioPlayData; ts?: number }
+  | { kind: 'audio_duck'; data: WsAudioDuckData; ts?: number }
+  | { kind: 'audio_restore'; data: WsAudioDuckData; ts?: number }
+  | { kind: 'general_audio'; data: WsGeneralAudioData; ts?: number }
+  | { kind: 'alert'; data: WsAlertData; ts?: number }
+  | { kind: 'other'; rawKind: string; data: Record<string, unknown>; ts?: number };

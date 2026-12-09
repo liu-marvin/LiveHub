@@ -18,6 +18,7 @@ import json
 import re
 from pathlib import Path
 from typing import Any, Iterator
+from urllib import parse as urlparse
 
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
@@ -27,11 +28,28 @@ _ROOT = Path(__file__).resolve().parents[2]
 _PREVIEW_PATH = "/api/preview"
 _LIST_SUFFIXES = frozenset({"", "clips", "index"})
 _CLIP_ID_RE = re.compile(r"^[一-鿿A-Za-z0-9_.\-]{1,128}$")
+_BUNDLE_VERSION_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+_GENERAL_EVENT_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
-_ALLOWED_SUFFIXES = frozenset({".mp4", ".m4v", ".webm"})
+_AUDIO_SUFFIXES = (".mp3", ".wav", ".aac", ".m4a", ".ogg")
+_ALLOWED_SUFFIXES = frozenset({".mp4", ".m4v", ".webm", *_AUDIO_SUFFIXES})
+_MEDIA_TYPES: dict[str, str] = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".aac": "audio/aac",
+    ".m4a": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".webm": "video/webm",
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+}
 _CHUNK = 64 * 1024
 
 MEDIA_TYPE = "video/mp4"
+
+
+def _media_type_for_path(path: Path) -> str:
+    return _MEDIA_TYPES.get(path.suffix.lower(), MEDIA_TYPE)
 
 
 class RangeError(ValueError):
@@ -174,13 +192,39 @@ def _clip_entry(bundle_dir: Path, clip: dict, bundle_version: str = "") -> dict:
         if isinstance(legacy, str) and legacy.strip():
             name = legacy.strip()
             media_ref = name if "/" in name else f"clips/{name}"
+    clip_type = str(
+        clip.get("clip_type")
+        or semantic.get("clip_type")
+        or clip.get("clip_struct_type")
+        or ""
+    )
+    clip_phase = str(clip.get("clip_phase") or semantic.get("clip_phase") or "")
+    raw_dur = clip.get("duration_ms")
+    if raw_dur is None and isinstance(clip.get("media"), dict):
+        raw_dur = clip["media"].get("duration_ms")
+    try:
+        duration_ms = int(raw_dur) if raw_dur is not None else 0
+    except (TypeError, ValueError):
+        duration_ms = 0
+    mime_type = _media_type_for_path(media) if media is not None else ""
+    valid_cid = bool(_CLIP_ID_RE.fullmatch(cid))
+    if valid_cid and bundle_version:
+        entry_url: str | None = f"{_PREVIEW_PATH}/{bundle_version}/{cid}"
+    elif valid_cid:
+        entry_url = f"{_PREVIEW_PATH}/{cid}"
+    else:
+        entry_url = None
     return {
         "clip_id": cid,
         "bundle_version": bundle_version,
-        "url": f"{_PREVIEW_PATH}/{cid}" if _CLIP_ID_RE.fullmatch(cid) else None,
+        "url": entry_url,
         "media": media_ref,
         "bytes": media.stat().st_size if media else 0,
         "available": media is not None,
+        "clip_type": clip_type,
+        "clip_phase": clip_phase,
+        "duration_ms": duration_ms,
+        "mime_type": mime_type,
         "intent": semantic.get("intent"),
         "response_key": clip.get("response_key"),
         "ai_label_required": bool(clip.get("ai_label_required", False)),
@@ -251,6 +295,7 @@ def _iter_bytes(path: Path, start: int, length: int) -> Iterator[bytes]:
 def _stream(path: Path, method: str, range_header: str | None,
             trace_id: str) -> Response:
     size = path.stat().st_size
+    media_type = _media_type_for_path(path)
     try:
         span = _parse_range(range_header, size)
     except RangeError as exc:
@@ -259,17 +304,17 @@ def _stream(path: Path, method: str, range_header: str | None,
     base = {"Accept-Ranges": "bytes", "Cache-Control": "no-store"}
     if method == "HEAD":
         # HEAD 绝不携带正文；报告完整实体长度。
-        return Response(status_code=200, content=b"", media_type=MEDIA_TYPE,
+        return Response(status_code=200, content=b"", media_type=media_type,
                         headers={**base, "Content-Length": str(size)})
     if span is None:
         return StreamingResponse(
-            _iter_bytes(path, 0, size), status_code=200, media_type=MEDIA_TYPE,
+            _iter_bytes(path, 0, size), status_code=200, media_type=media_type,
             headers={**base, "Content-Length": str(size)},
         )
     start, end = span
     length = end - start + 1
     return StreamingResponse(
-        _iter_bytes(path, start, length), status_code=206, media_type=MEDIA_TYPE,
+        _iter_bytes(path, start, length), status_code=206, media_type=media_type,
         headers={**base, "Content-Length": str(length),
                  "Content-Range": f"bytes {start}-{end}/{size}"},
     )
@@ -297,6 +342,88 @@ def _list_response(policy: dict | None, trace_id: str) -> Response:
     }, trace_id))
 
 
+def _resolve_general_audio(policy: dict | None, event_type: str) -> Path | None:
+    """按 policy.general_audio_dir -> bundles/v-general-* -> policy.general_audio_map 顺序定位通用互动音频。"""
+    raw_dir = str((policy or {}).get("general_audio_dir") or "").strip()
+    if raw_dir:
+        base_dir = Path(raw_dir)
+        if not base_dir.is_absolute():
+            base_dir = _ROOT / base_dir
+        resolved_base = base_dir.resolve()
+        for ext in _AUDIO_SUFFIXES:
+            candidate = (resolved_base / f"{event_type}{ext}").resolve()
+            try:
+                candidate.relative_to(resolved_base)
+            except ValueError:
+                continue
+            if candidate.is_file():
+                return candidate
+
+    root = _bundles_root(policy).resolve()
+    if root.is_dir():
+        for bundle_dir in sorted(root.glob("v-general-*")):
+            if not bundle_dir.is_dir():
+                continue
+            resolved_bundle = bundle_dir.resolve()
+            if resolved_bundle.parent != root:
+                continue
+            try:
+                manifest = _read_json(resolved_bundle / "manifest.json")
+            except (OSError, ValueError, TypeError):
+                continue
+            clips = manifest.get("clips")
+            if not isinstance(clips, list):
+                continue
+            for clip in clips:
+                if not isinstance(clip, dict):
+                    continue
+                trigger = str(clip.get("trigger_type") or "").strip()
+                cid = str(clip.get("clip_id") or "").strip()
+                if trigger == event_type or cid == f"general-{event_type}":
+                    media = _resolve_media(resolved_bundle, clip)
+                    if media is not None and media.suffix.lower() in _AUDIO_SUFFIXES:
+                        return media
+
+    explicit_map = (policy or {}).get("general_audio_map")
+    if isinstance(explicit_map, dict):
+        mapped = explicit_map.get(event_type)
+        if mapped:
+            raw_path = Path(str(mapped))
+            cand = (raw_path if raw_path.is_absolute() else (_ROOT / raw_path)).resolve()
+            if cand.is_file() and cand.suffix.lower() in _AUDIO_SUFFIXES:
+                return cand
+    return None
+
+
+def _resolve_bundle_clip(
+    policy: dict | None, bundle_version: str, clip_id: str
+) -> tuple[bool, Path | None]:
+    """按指定 bundle_version 解析 clip，不依赖 active_bundle.json。"""
+    root = _bundles_root(policy).resolve()
+    bundle_dir = (root / bundle_version).resolve()
+    if bundle_dir.parent != root:
+        return False, None
+    try:
+        manifest = _read_json(bundle_dir / "manifest.json")
+        clips = manifest.get("clips")
+        if not isinstance(clips, list):
+            return False, None
+    except (OSError, ValueError, TypeError):
+        return False, None
+
+    known = False
+    for clip in clips:
+        if not isinstance(clip, dict):
+            continue
+        if str(clip.get("clip_id") or "").strip() != clip_id:
+            continue
+        known = True
+        media = _resolve_media(bundle_dir, clip)
+        if media is not None:
+            return True, media
+    return known, None
+
+
 def handle(path: str, method: str, headers: dict[str, str] | None,
            policy: dict | None, trace_id: str) -> Response:
     """``/api/preview`` 和 ``/api/preview/...`` 的 shell 本地分发。
@@ -307,9 +434,59 @@ def handle(path: str, method: str, headers: dict[str, str] | None,
     if method not in ("GET", "HEAD"):
         return _err(405, "preview is read-only (GET/HEAD)", trace_id)
     suffix = path[len(_PREVIEW_PATH):].lstrip("/") if path.startswith(_PREVIEW_PATH) else ""
+    raw_headers = headers or {}
+    range_header = raw_headers.get("range") or raw_headers.get("Range")
+
+    # 1. 列表查询
     if suffix in _LIST_SUFFIXES:
         return _list_response(policy, trace_id)
-    if "/" in suffix or not _CLIP_ID_RE.fullmatch(suffix):
+
+    # 拒绝原始路径中的 %2F 编码斜杠穿越
+    if "%2f" in suffix.lower():
+        return _err(404, f"unknown preview clip: {suffix}", trace_id)
+
+    # 2. 通用互动音频：先拦空参数，再匹配 general/{event_type}
+    if suffix == "general" or suffix == "general/":
+        return _err(404, f"unknown general audio: {suffix}", trace_id)
+    if suffix.startswith("general/"):
+        event_type = suffix[len("general/"):]
+        if (
+            not event_type
+            or "/" in event_type
+            or ".." in event_type
+            or not _GENERAL_EVENT_RE.fullmatch(event_type)
+        ):
+            return _err(404, f"unknown general audio: {suffix}", trace_id)
+        media = _resolve_general_audio(policy, event_type)
+        if media is None:
+            return _err(404, f"unknown general audio: {event_type}", trace_id)
+        return _stream(media, method, range_header, trace_id)
+
+    # 3. 两段按版本寻址：{bundle_version}/{clip_id}（不依赖 active_bundle.json）
+    if "/" in suffix:
+        parts = suffix.split("/")
+        if len(parts) != 2:
+            return _err(404, f"unknown preview clip: {suffix}", trace_id)
+        bundle_version, raw_clip_id = parts
+        if (
+            not bundle_version
+            or ".." in bundle_version
+            or not _BUNDLE_VERSION_RE.fullmatch(bundle_version)
+        ):
+            return _err(404, f"unknown preview clip: {suffix}", trace_id)
+        clip_id = urlparse.unquote(raw_clip_id)
+        if "/" in clip_id or "\\" in clip_id or not _CLIP_ID_RE.fullmatch(clip_id):
+            return _err(404, f"unknown preview clip: {suffix}", trace_id)
+        known, media = _resolve_bundle_clip(policy, bundle_version, clip_id)
+        if media is not None:
+            return _stream(media, method, range_header, trace_id)
+        if known:
+            return _err(404, f"media for {clip_id} is unavailable or outside the bundle", trace_id)
+        return _err(404, f"unknown preview clip: {suffix}", trace_id)
+
+    # 4. 兼容单段 /{clip_id}
+    clip_id = urlparse.unquote(suffix)
+    if "/" in clip_id or "\\" in clip_id or not _CLIP_ID_RE.fullmatch(clip_id):
         return _err(404, f"unknown preview clip: {suffix}", trace_id)
     try:
         _version, bundles = _active_bundles(_bundles_root(policy))
@@ -318,16 +495,15 @@ def handle(path: str, method: str, headers: dict[str, str] | None,
     known = False
     for _bundle_version, bundle_dir, clips in bundles:
         for clip in clips:
-            if str(clip.get("clip_id") or "").strip() != suffix:
+            if str(clip.get("clip_id") or "").strip() != clip_id:
                 continue
             known = True
             media = _resolve_media(bundle_dir, clip)
             if media is None:
                 continue
-            raw = headers or {}
-            return _stream(media, method, raw.get("range") or raw.get("Range"), trace_id)
+            return _stream(media, method, range_header, trace_id)
     if known:
-        return _err(404, f"media for {suffix} is unavailable or outside the bundle", trace_id)
+        return _err(404, f"media for {clip_id} is unavailable or outside the bundle", trace_id)
     return _err(404, f"unknown preview clip: {suffix}", trace_id)
 
 

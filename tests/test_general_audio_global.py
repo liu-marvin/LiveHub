@@ -6,13 +6,12 @@
 - 触发时：音乐鸭降 + 播放 general_audio，不切视频（除非有 main.general）
 """
 
+from unittest.mock import Mock, patch
+
 import pytest
-from unittest.mock import Mock, patch, MagicMock
-from pathlib import Path
-from src.broadcast_director.streamer import (
-    _RUNTIME, _get_director
-)
+
 from src.broadcast_director.obs_client import ObsDirector
+from src.broadcast_director.streamer import _RUNTIME
 
 
 class TestGeneralAudioGlobal:
@@ -99,12 +98,6 @@ class TestGeneralAudioGlobal:
         streamer_mod._DIRECTOR = mock_director
 
         try:
-            bundles_dir = Path("/fake/bundles")
-            active = {
-                "bundle_version": "v-talent-test",
-                "extra": {"bundle_versions": ["v-talent-test"]}
-            }
-
             # 当前正在播放 main.special (dance)
             with _RUNTIME.lock:
                 _RUNTIME.current_clip = "talent-dance-001"
@@ -136,12 +129,6 @@ class TestGeneralAudioGlobal:
         streamer_mod._DIRECTOR = mock_director
 
         try:
-            bundles_dir = Path("/fake/bundles")
-            active = {
-                "bundle_version": "v-talent-test",
-                "extra": {"bundle_versions": ["v-talent-test"]}
-            }
-
             # 当前播放不可打断的 clip
             with _RUNTIME.lock:
                 _RUNTIME.current_clip = "talent-dance-001"
@@ -167,12 +154,6 @@ class TestGeneralAudioGlobal:
         streamer_mod._DIRECTOR = mock_director
 
         try:
-            bundles_dir = Path("/fake/bundles")
-            active = {
-                "bundle_version": "v-talent-test",
-                "extra": {"bundle_versions": ["v-talent-test"]}
-            }
-
             # 当前 clip 自然结束（不在 recent 中，不在冷却中）
             with _RUNTIME.lock:
                 _RUNTIME.current_clip = ""
@@ -200,6 +181,7 @@ class TestGeneralAudioGlobal:
             "user_share": 60,      # 60秒冷却
             "user_follow": 30,     # 30秒冷却
         }
+        assert cooldown_configs["user_gift"] == 10
 
         # 验证配合 accumulated_likes/accumulated_gifts 使用
         # accumulated_likes=10: 达到10个点赞触发

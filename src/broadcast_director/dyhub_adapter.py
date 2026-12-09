@@ -63,6 +63,7 @@ class NormalizedDyEvent:
     source: str
     priority: int
     raw: dict[str, Any]
+    intent: str | None = None
 
 
 def to_event(ev: dict[str, Any], room_id: str = "default") -> NormalizedDyEvent | None:
@@ -95,15 +96,15 @@ def to_event(ev: dict[str, Any], room_id: str = "default") -> NormalizedDyEvent 
         count = int(ev.get("repeatCount", 1) or 1)
         diamond = int(ev.get("diamondCount", 0) or 0)
         return NormalizedDyEvent(kind, f"{name}x{count}", nick, float(diamond),
-                                 "dyhub", gift_priority(diamond), raw)
+                                 "dyhub", gift_priority(diamond), raw, intent="user_gift")
     if etype == "member":
         priority = 4 if fans_club else 3
-        return NormalizedDyEvent(kind, f"{nick} 来了", nick, 0.0, "dyhub", priority, raw)
+        return NormalizedDyEvent(kind, f"{nick} 来了", nick, 0.0, "dyhub", priority, raw, intent="user_enter")
     if etype == "like":
         count = int(ev.get("count", 0) or 0)
-        return NormalizedDyEvent(kind, "", nick, float(count), "dyhub", 2, raw)
+        return NormalizedDyEvent(kind, "", nick, float(count), "dyhub", 2, raw, intent="user_like")
     if etype == "follow":
-        return NormalizedDyEvent(kind, nick, nick, 0.0, "dyhub", 3, raw)
+        return NormalizedDyEvent(kind, nick, nick, 0.0, "dyhub", 3, raw, intent="user_follow")
     return None
 
 
@@ -123,7 +124,7 @@ def feed_b_state(state: Any, dy_event: dict[str, Any],
         event_id = None
         user = dy_event.get("user", "")
         text = dy_event.get("text", "")
-        intent = None
+        intent = dy_event.get("intent")
         room_id = "default"
 
     req = _Req()
@@ -252,14 +253,14 @@ def livetap_to_event(ev: dict[str, Any], room_id: str = "default") -> Normalized
         count = int(ev.get("repeatCount", 1) or 1)
         diamond = int(ev.get("diamondCount", 0) or 0)
         return NormalizedDyEvent(kind, f"{name}x{count}", nick, float(diamond),
-                                 "livetap", gift_priority(diamond), raw)
+                                 "livetap", gift_priority(diamond), raw, intent="user_gift")
     if etype == "member":
-        return NormalizedDyEvent(kind, f"{nick} 来了", nick, 0.0, "livetap", 3, raw)
+        return NormalizedDyEvent(kind, f"{nick} 来了", nick, 0.0, "livetap", 3, raw, intent="user_enter")
     if etype == "like":
         return NormalizedDyEvent(kind, "", nick, float(ev.get("count", 0) or 0),
-                                 "livetap", 2, raw)
+                                 "livetap", 2, raw, intent="user_like")
     if etype == "follow":
-        return NormalizedDyEvent(kind, nick, nick, 0.0, "livetap", 3, raw)
+        return NormalizedDyEvent(kind, nick, nick, 0.0, "livetap", 3, raw, intent="user_follow")
     return None
 
 

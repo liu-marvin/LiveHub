@@ -71,13 +71,15 @@ def test_empty_product_scope_returns_unmatched_reason() -> None:
     picks, reason = pick_composed_with_reason(evt, indexes, SimpleNamespace(is_cooling=lambda c: False), [])
     assert picks == []
     assert reason == "product_no_clips"
-    with pytest.raises(IndexError_):
+    with pytest.raises(NotImplementedError, match="clip 级选择已废弃"):
         pick_composed(evt, indexes, SimpleNamespace(is_cooling=lambda c: False), [])
 
 
 def test_missing_primary_index_still_rejects_whole_bundle() -> None:
     indexes = build_five_indexes(_manifest())
     indexes.pop("by_role")
-    with pytest.raises(IndexError_, match="primary index missing"):
-        pick_composed(SimpleNamespace(intent="general", product_id=""),
-                      indexes, SimpleNamespace(is_cooling=lambda c: False), [])
+    with pytest.raises(IndexError_, match="index set missing"):
+        pick_composed_with_reason(
+            SimpleNamespace(intent="general", product_id=""),
+            indexes, SimpleNamespace(is_cooling=lambda c: False), [],
+        )

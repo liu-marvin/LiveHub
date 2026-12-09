@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import wraps
 from threading import RLock
@@ -39,6 +40,8 @@ VIP_TEXT_SOURCE = os.environ.get("OBS_VIP_TEXT_SOURCE", "vip_nickname").strip() 
 PRODUCT_INFO_TEXT_SOURCE = (
     os.environ.get("OBS_PRODUCT_INFO_TEXT_SOURCE", "product_info").strip() or "product_info"
 )
+BGM_AUDIO_SOURCE = os.environ.get("OBS_BGM_AUDIO_SOURCE", "BGM音频").strip() or "BGM音频"
+GENERAL_AUDIO_SOURCE = os.environ.get("OBS_GENERAL_AUDIO_SOURCE", "互动音频").strip() or "互动音频"
 
 MEDIA_PLAY = "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PLAY"
 MEDIA_PAUSE = "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PAUSE"
@@ -53,16 +56,18 @@ _STREAM_WRITE_OPS = frozenset({"StartStream", "StopStream"})
 _READONLY_OPS = frozenset({
     "GetVersion", "GetSceneList", "GetCurrentProgramScene",
     "GetSceneItemList", "GetSourceActive", "GetInputSettings",
-    "GetMediaInputStatus", "GetInputVolume", "GetSourceFilterList",
+    "GetMediaInputStatus", "GetInputVolume", "GetInputMute", "GetSourceFilterList",
+    "GetVideoSettings", "GetSceneTransitionList",
 }) | _STREAM_READ_OPS
 _SCENE_WRITE_OPS = frozenset({
-    "SetCurrentProgramScene", "SetSceneItemEnabled", "SetSceneItemIndex", "SetInputSettings",
+    "SetCurrentProgramScene", "SetSceneItemEnabled", "SetSceneItemIndex",
+    "SetSceneItemTransform", "SetInputSettings",
 })
 _AI_MARK_OPS = frozenset({
     "SetAiLabelVisible", "WriteAiLabelMark",
 })
 _MEDIA_OPS = frozenset({
-    "TriggerMediaInputAction", "SetMediaInputCursor", "SetInputVolume",
+    "TriggerMediaInputAction", "SetMediaInputCursor", "SetInputVolume", "SetInputMute",
     "SetCurrentSceneTransition", "SetCurrentSceneTransitionDuration",
 })
 _FILTER_WRITE_OPS = frozenset({"CreateSourceFilter", "SetSourceFilterSettings"})
@@ -413,6 +418,27 @@ _PREWARM_TIMEOUT = 1.0      # 预热最长等待 1000ms（从 500ms 增加）
 _PREWARM_POLL_INTERVAL = 0.01  # 10ms 轮询间隔（从 20ms 减少）
 _SWITCH_PLAY_TIMEOUT = 0.8   # 切换时等待新源 PLAYING 最长 800ms
 
+# P2 新增：过渡效果类型
+TRANSITION_TYPE_CROSSFADE = "crossfade"
+TRANSITION_TYPE_CAMERA_SWITCH = "camera_switch"
+TRANSITION_TYPE_CUT = "cut"
+
+_TRANSITION_MAP: dict[str, str] = {
+    "crossfade": "Fade",
+    "fade": "Fade",
+    "camera_switch": "Cut",
+    "cut": "Cut",
+    "slide": "Slide",
+}
+# OBS 内部跨语言转场类型 ID（解决中文版 OBS 转场名为「淡入淡出」「直接切换」导致的 code 600）
+_TRANSITION_KIND_MAP: dict[str, str] = {
+    "crossfade": "fade_transition",
+    "fade": "fade_transition",
+    "camera_switch": "cut_transition",
+    "cut": "cut_transition",
+    "slide": "slide_transition",
+}
+
 
 @dataclass
 class ObsDirector:
@@ -436,10 +462,17 @@ class ObsDirector:
     active: int = 0
     loaded: dict[int, str] = field(default_factory=lambda: {0: "", 1: ""})
     vip_text_source: str = field(default=VIP_TEXT_SOURCE)
+    # P2 新增：过渡效果配置
+    transition_type: str = TRANSITION_TYPE_CROSSFADE
+    transition_duration_ms: int = 450
+    # 管道 B 强制静音视频槽（独立音频轨接管声音）；False 仅用于兼容旧单声道测试
+    video_muted: bool = True
     # 是否真正处于双缓冲模式（两个槽位名称不同且都在 OBS 中存在）
     dual_buffer: bool = field(default=False, init=False)
     # 惰性验证标记
     _validated: bool = field(default=False, init=False)
+    # 校验通过的实际 OBS 场景名（默认回退 SCENE_AI_LIVE）
+    _scene_name: str = field(default_factory=lambda: SCENE_AI_LIVE, init=False)
 
     def __post_init__(self) -> None:
         # 判断是否为真正的双缓冲：两个槽位名不同
@@ -448,6 +481,16 @@ class ObsDirector:
         # 这避免了静默回退单缓冲导致的隐性黑屏
         if self.dual_buffer:
             self._ensure_validated()
+
+    def set_transition(self, transition_type: str, duration_ms: int) -> None:
+        """动态设置过渡效果类型和时长
+
+        Args:
+            transition_type: "crossfade" | "camera_switch" | "cut"
+            duration_ms: 过渡时长(毫秒)
+        """
+        self.transition_type = transition_type
+        self.transition_duration_ms = duration_ms
 
     def _ensure_validated(self) -> None:
         """强制验证双缓冲源是否存在，启动时即验证，失败直接抛出异常。
@@ -461,7 +504,18 @@ class ObsDirector:
         try:
             from .obs_client import _READ
             items = []
+            validated_scene_name: str | None = None
+            fallback_items: list[dict[str, Any]] = []
+            fallback_scene_name: str | None = None
             checked_scenes = set()
+
+            def _has_both_slots(scene_items_list: list[dict[str, Any]]) -> bool:
+                names = {
+                    item.get("sourceName")
+                    for item in scene_items_list
+                    if item.get("sourceName")
+                }
+                return self.slots[0] in names and self.slots[1] in names
 
             # 1. 优先查当前节目场景
             try:
@@ -470,9 +524,15 @@ class ObsDirector:
                 if current_scene_name:
                     checked_scenes.add(current_scene_name)
                     scene_items = _READ.query("GetSceneItemList", {"sceneName": current_scene_name})
-                    items = scene_items.get("sceneItems", [])
-                    if items:
-                        print(f"[ObsDirector] 在当前节目场景 '{current_scene_name}' 中验证双缓冲源")
+                    scene_items_list = scene_items.get("sceneItems", [])
+                    if scene_items_list:
+                        if _has_both_slots(scene_items_list):
+                            items = scene_items_list
+                            validated_scene_name = current_scene_name
+                            print(f"[ObsDirector] 在当前节目场景 '{current_scene_name}' 中验证双缓冲源")
+                        elif not fallback_items:
+                            fallback_items = scene_items_list
+                            fallback_scene_name = current_scene_name
             except Exception:
                 pass
 
@@ -484,10 +544,16 @@ class ObsDirector:
                     checked_scenes.add(scene_name)
                     try:
                         scene_items = _READ.query("GetSceneItemList", {"sceneName": scene_name})
-                        items = scene_items.get("sceneItems", [])
-                        if items:
-                            print(f"[ObsDirector] 在配置场景 '{scene_name}' 中验证双缓冲源")
-                            break
+                        scene_items_list = scene_items.get("sceneItems", [])
+                        if scene_items_list:
+                            if _has_both_slots(scene_items_list):
+                                items = scene_items_list
+                                validated_scene_name = scene_name
+                                print(f"[ObsDirector] 在配置场景 '{scene_name}' 中验证双缓冲源")
+                                break
+                            elif not fallback_items:
+                                fallback_items = scene_items_list
+                                fallback_scene_name = scene_name
                     except Exception:
                         continue
 
@@ -503,17 +569,19 @@ class ObsDirector:
                         try:
                             scene_items = _READ.query("GetSceneItemList", {"sceneName": scene_name})
                             scene_items_list = scene_items.get("sceneItems", [])
-                            if scene_items_list:
-                                # 检查该场景是否包含我们要找的两个源
-                                source_names_in_scene = {item.get("sourceName") for item in scene_items_list if item.get("sourceName")}
-                                if self.slots[0] in source_names_in_scene and self.slots[1] in source_names_in_scene:
-                                    items = scene_items_list
-                                    print(f"[ObsDirector] 在场景 '{scene_name}' 中找到双缓冲源")
-                                    break
+                            if scene_items_list and _has_both_slots(scene_items_list):
+                                items = scene_items_list
+                                validated_scene_name = scene_name
+                                print(f"[ObsDirector] 在场景 '{scene_name}' 中找到双缓冲源")
+                                break
                         except Exception:
                             continue
                 except Exception:
                     pass
+
+            if not items and fallback_items:
+                items = fallback_items
+                validated_scene_name = fallback_scene_name
 
             if not items:
                 raise ObsUnavailable(
@@ -529,29 +597,33 @@ class ObsDirector:
                 raise ObsUnavailable(
                     f"双缓冲源缺失: {missing}。请在 OBS 场景中添加这两个媒体源。"
                 )
-            print(f"[ObsDirector] 双缓冲验证通过: {self.slots[0]}, {self.slots[1]}")
+            if validated_scene_name:
+                self._scene_name = validated_scene_name
+            print(f"[ObsDirector] 双缓冲验证通过: {self.slots[0]}, {self.slots[1]} (scene={self._scene_name})")
         except ObsUnavailable:
             raise
         except Exception as e:
-            raise ObsUnavailable(f"双缓冲源验证失败: {e}")
+            raise ObsUnavailable(f"双缓冲源验证失败: {e}") from e
 
     def set_slot_visible(self, source: str, visible: bool) -> ObsReceipt:
         """OBS WebSocket v5 visibility applies to a scene item, not the source."""
-        items = _READ.query("GetSceneItemList", {"sceneName": SCENE_AI_LIVE})
+        scene_name = self._scene_name
+        items = _READ.query("GetSceneItemList", {"sceneName": scene_name})
         ids = [item.get("sceneItemId") for item in items.get("sceneItems", [])
                if item.get("sourceName") == source and type(item.get("sceneItemId")) is int]
         if len(ids) != 1:
-            return ObsReceipt(False, f"Expected one OBS scene item for {source} in {SCENE_AI_LIVE}")
+            return ObsReceipt(False, f"Expected one OBS scene item for {source} in {scene_name}")
         return self.client.call("SetSceneItemEnabled", {
-            "sceneName": SCENE_AI_LIVE, "sceneItemId": ids[0], "sceneItemEnabled": visible,
+            "sceneName": scene_name, "sceneItemId": ids[0], "sceneItemEnabled": visible,
         })
 
     def ensure_on_air_visible(self) -> ObsReceipt:
         source = self.slots[self.active]
-        items = _READ.query("GetSceneItemList", {"sceneName": SCENE_AI_LIVE})
+        scene_name = self._scene_name
+        items = _READ.query("GetSceneItemList", {"sceneName": scene_name})
         matching = [item for item in items.get("sceneItems", []) if item.get("sourceName") == source]
         if len(matching) != 1:
-            return ObsReceipt(False, f"Expected one on-air item for {source} in {SCENE_AI_LIVE}")
+            return ObsReceipt(False, f"Expected one on-air item for {source} in {scene_name}")
         if matching[0].get("sceneItemEnabled") is True:
             return ObsReceipt(True, "On-air item remains visible")
         return self.set_slot_visible(source, True)
@@ -579,7 +651,10 @@ class ObsDirector:
         return ObsReceipt(True, "No opacity reset needed")
 
     def _dissolve_out(self, source: str) -> bool:
-        """Reveal the already-playing full-opacity layer beneath the outgoing one."""
+        """Reveal the already-playing full-opacity layer beneath the outgoing one.
+
+        使用配置的 transition_duration_ms 和 transition_type。
+        """
         try:
             existing = self._dissolve_filter(source)
             if not existing:
@@ -591,21 +666,115 @@ class ObsDirector:
                     return False  # A safe hard cut is still available.
             elif existing.get("filterKind") != _DISSOLVE_KIND or not existing.get("filterEnabled"):
                 return False  # Do not take over an unrelated or manually disabled filter.
+
+            # P2: 使用可配置的过渡时长和类型
+            dissolve_seconds = self.transition_duration_ms / 1000.0
+            dissolve_steps = max(1, int(dissolve_seconds / 0.0375))  # 保持 ~37.5ms/步
+
             start = time.monotonic()
-            for step in range(1, _DISSOLVE_STEPS):
-                due = start + step * _DISSOLVE_SECONDS / _DISSOLVE_STEPS
+            for step in range(1, dissolve_steps):
+                due = start + step * dissolve_seconds / dissolve_steps
                 time.sleep(max(0.0, due - time.monotonic()))
-                if not self._set_dissolve_opacity(source, 1.0 - step / _DISSOLVE_STEPS).accepted:
+                if not self._set_dissolve_opacity(source, 1.0 - step / dissolve_steps).accepted:
                     break  # Finish with a hard cut; the incoming source is already safe.
-            due = start + _DISSOLVE_SECONDS
+            due = start + dissolve_seconds
             time.sleep(max(0.0, due - time.monotonic()))
             return True
         except (ObsUnavailable, OSError, RuntimeError):
             return False
 
+    def ensure_slot_fit_canvas(self, source: str) -> ObsReceipt:
+        """将视频槽场景项锁定为画布边界框等比铺满（OBS_BOUNDS_SCALE_OUTER），
+        解决不同分辨率切片（如 480x864 / 720x1280 / 768x1344）切换时缩在角落或溢出画布的问题。
+        """
+        try:
+            video_settings = _READ.query("GetVideoSettings")
+        except (ObsUnavailable, OSError, RuntimeError, PermissionError):
+            return ObsReceipt(True, "canvas dimensions unavailable; skip transform")
+        base_w = video_settings.get("baseWidth")
+        base_h = video_settings.get("baseHeight")
+        if not (isinstance(base_w, (int, float)) and isinstance(base_h, (int, float)) and base_w > 0 and base_h > 0):
+            return ObsReceipt(True, "canvas dimensions unavailable; skip transform")
+
+        scene_name = self._scene_name
+        try:
+            items = _READ.query("GetSceneItemList", {"sceneName": scene_name})
+        except (ObsUnavailable, OSError, RuntimeError, PermissionError) as exc:
+            return ObsReceipt(False, f"Cannot query scene items for transform: {exc}")
+        ids = [
+            item.get("sceneItemId")
+            for item in items.get("sceneItems", [])
+            if item.get("sourceName") == source and type(item.get("sceneItemId")) is int
+        ]
+        if len(ids) != 1:
+            return ObsReceipt(False, f"Expected one OBS scene item for {source} in {scene_name}")
+
+        return self.client.call("SetSceneItemTransform", {
+            "sceneName": scene_name,
+            "sceneItemId": ids[0],
+            "sceneItemTransform": {
+                "positionX": 0.0,
+                "positionY": 0.0,
+                "alignment": 5,
+                "rotation": 0.0,
+                "boundsType": "OBS_BOUNDS_SCALE_OUTER",
+                "boundsAlignment": 0,
+                "boundsWidth": float(base_w),
+                "boundsHeight": float(base_h),
+                "cropLeft": 0,
+                "cropRight": 0,
+                "cropTop": 0,
+                "cropBottom": 0,
+            },
+        })
+
+    def _resolve_scene_transition(self, transition_type: str) -> tuple[str, bool]:
+        """将语义转场名解析为 OBS 当前语言环境下实际存在的转场名及是否固定时长。"""
+        mapped_name = _TRANSITION_MAP.get(transition_type, transition_type)
+        desired_kind = _TRANSITION_KIND_MAP.get(transition_type)
+        try:
+            result = _READ.query("GetSceneTransitionList")
+            transitions = result.get("transitions") if isinstance(result, dict) else None
+        except (ObsUnavailable, OSError, RuntimeError, PermissionError):
+            transitions = None
+
+        if isinstance(transitions, list) and transitions:
+            for item in transitions:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("transitionName") or "")
+                if name in (transition_type, mapped_name):
+                    return name, bool(item.get("transitionFixed", False))
+            if desired_kind:
+                for item in transitions:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("transitionKind") == desired_kind and item.get("transitionName"):
+                        return str(item["transitionName"]), bool(item.get("transitionFixed", False))
+        return mapped_name, False
+
+    def _set_scene_transition(self, transition_type: str, duration_ms: int) -> ObsReceipt:
+        """设置 OBS 场景过渡效果
+
+        Args:
+            transition_type: "crossfade" | "fade" | "camera_switch" | "cut" | "slide" | 其他转场名
+            duration_ms: 过渡时长(毫秒)
+        """
+        obs_name, is_fixed = self._resolve_scene_transition(transition_type)
+        receipt = self.client.call("SetCurrentSceneTransition", {
+            "transitionName": obs_name,
+        })
+        if not receipt.accepted or is_fixed:
+            return receipt
+        clamped_ms = max(50, min(20000, int(duration_ms)))
+        return self.client.call("SetCurrentSceneTransitionDuration", {
+            "transitionDuration": clamped_ms,
+        })
+
     def _keep_below(self, standby: str, on_air: str) -> ObsReceipt:
         """Keep the loading slot behind the on-air frame until handoff."""
-        items = _READ.query("GetSceneItemList", {"sceneName": SCENE_AI_LIVE})
+        scene_name = self._scene_name
+        items = _READ.query("GetSceneItemList", {"sceneName": scene_name})
         by_name = {item.get("sourceName"): item for item in items.get("sceneItems", [])}
         new = by_name.get(standby, {})
         old = by_name.get(on_air, {})
@@ -615,7 +784,7 @@ class ObsDirector:
         if new_index < old_index:
             return ObsReceipt(True, "Standby is behind the on-air item")
         return self.client.call("SetSceneItemIndex", {
-            "sceneName": SCENE_AI_LIVE,
+            "sceneName": scene_name,
             "sceneItemId": new["sceneItemId"],
             "sceneItemIndex": old_index,
         })
@@ -629,7 +798,10 @@ class ObsDirector:
         hidden = self.set_slot_visible(source, False)
         if not hidden.accepted:
             return hidden
-        self._set_volume_with_retry(source, -60.0, verify=True)
+        if self.video_muted:
+            self._enforce_video_mute(source, verify=True)
+        else:
+            self._set_volume_with_retry(source, -60.0, verify=True)
         receipt = self.client.call("SetInputSettings", {
             "inputName": source,
             "inputSettings": {"local_file": clip_path, "looping": loop,
@@ -638,6 +810,7 @@ class ObsDirector:
         })
         if receipt.accepted:
             self.loaded[slot] = clip_path
+            self.ensure_slot_fit_canvas(source)
         return receipt
 
     def _prepare_single_buffer(self, clip_path: str) -> ObsReceipt:
@@ -647,25 +820,46 @@ class ObsDirector:
         })
         if receipt.accepted:
             self.loaded[0] = clip_path
-            # 单缓冲模式也显式设置音量归一化，避免素材间音量差异
-            self.client.call("SetInputVolume", {"inputName": self.media_source, "volumeDb": 0.0})
+            self.ensure_slot_fit_canvas(self.media_source)
+            if self.video_muted:
+                self._enforce_video_mute(self.media_source, verify=False)
+            else:
+                # 单缓冲模式也显式设置音量归一化，避免素材间音量差异
+                self.client.call("SetInputVolume", {"inputName": self.media_source, "inputVolumeDb": 0.0})
         return receipt
 
-    def switch(self, clip_path: str) -> ObsReceipt:
+    def switch(
+        self,
+        clip_path: str,
+        *,
+        target_volume_db: float | None = None,
+        old_volume_db: float | None = None,
+    ) -> ObsReceipt:
         """切换到新切片。双缓冲：A/B 无缝交叉淡化；单缓冲：回退 RESTART。"""
         if self.dual_buffer:
             self._ensure_validated()
             if not self.dual_buffer:
-                return self._switch_single_buffer(clip_path)
-            return self._switch_dual_buffer(clip_path)
+                return self._switch_single_buffer(clip_path, target_volume_db=target_volume_db)
+            return self._switch_dual_buffer(
+                clip_path,
+                target_volume_db=target_volume_db,
+                old_volume_db=old_volume_db,
+            )
         else:
-            return self._switch_single_buffer(clip_path)
+            return self._switch_single_buffer(clip_path, target_volume_db=target_volume_db)
 
     def standby(self) -> int:
         return 1 - self.active
 
-    def _crossfade_audio(self, old_slot: int, new_slot: int) -> None:
-        """纯音频交叉淡化：旧槽 0dB→-60dB，新槽 -60dB→0dB，同步进行。
+    def _crossfade_audio(
+        self,
+        old_slot: int,
+        new_slot: int,
+        *,
+        old_start_db: float = 0.0,
+        new_target_db: float = 0.0,
+    ) -> None:
+        """纯音频交叉淡化：旧槽 old_start_db→-60dB，新槽 -60dB→new_target_db，同步进行。
 
         视频已在调用前瞬时切换完成，此处仅处理音频平滑过渡。
         强制重置初始音量，防止上轮残留导致音量不一致。
@@ -673,15 +867,17 @@ class ObsDirector:
         120ms/4步=30ms/步，验证重试在 10ms 内完成，不影响实时性。
         关键：使用 uncached 回读，避免读到 1 秒前的缓存音量。
         """
+        old_start = float(old_start_db)
+        new_target = float(new_target_db)
         # 强制重置初始状态（防上轮被打断残留）— 关键节点，开启验证
-        self._set_volume_with_retry(self.slots[old_slot], 0.0, verify=True)
+        self._set_volume_with_retry(self.slots[old_slot], old_start, verify=True)
         self._set_volume_with_retry(self.slots[new_slot], -60.0, verify=True)
 
         step_ms = self.fade_ms / _FADE_STEPS
         for i in range(1, _FADE_STEPS + 1):
             t = i / _FADE_STEPS
-            old_db = -60.0 * t          # 旧：0 → -60
-            new_db = -60.0 * (1.0 - t)  # 新：-60 → 0
+            old_db = old_start + (-60.0 - old_start) * t
+            new_db = -60.0 + (new_target - (-60.0)) * t
             # 所有步进开启验证，容差进一步收紧，确保音量平滑无跳变
             self._set_volume_with_retry(self.slots[old_slot], round(old_db, 2), verify=True)
             self._set_volume_with_retry(self.slots[new_slot], round(new_db, 2), verify=True)
@@ -690,20 +886,30 @@ class ObsDirector:
 
         # 终态修正 — 关键节点，开启验证
         self._set_volume_with_retry(self.slots[old_slot], -60.0, verify=True)
-        self._set_volume_with_retry(self.slots[new_slot], 0.0, verify=True)
+        self._set_volume_with_retry(self.slots[new_slot], new_target, verify=True)
 
-        # 最终兜底：再次验证新源音量确实为 0dB（防止 crossfade 被中断导致音量不准）
+        # 最终兜底：再次验证新源音量确实为 new_target（防止 crossfade 被中断导致音量不准）
         # 使用 uncached 回读，保证读到实时音量
         try:
             status = self.client.query_uncached("GetInputVolume", {"inputName": self.slots[new_slot]})
             actual_db = status.get("inputVolumeDb")
-            if actual_db is not None and abs(actual_db - 0.0) > 0.15:
-                print(f"[ObsDirector] FINAL VOLUME FIX: new_slot target=0.0dB, actual={actual_db}dB, forcing correction")
-                self._set_volume_with_retry(self.slots[new_slot], 0.0, verify=True, max_retries=5)
+            tol = 0.3 if abs(new_target + 60.0) < 1.0 else 0.15
+            if actual_db is not None and abs(actual_db - new_target) > tol:
+                print(
+                    f"[ObsDirector] FINAL VOLUME FIX: new_slot target={new_target}dB, "
+                    f"actual={actual_db}dB, forcing correction"
+                )
+                self._set_volume_with_retry(self.slots[new_slot], new_target, verify=True, max_retries=5)
         except Exception as e:
             print(f"[ObsDirector] Final volume verification failed: {e}")
 
-    def _set_volume_with_retry(self, source_name: str, volume_db: float, max_retries: int = 3, verify: bool = True) -> bool:
+    def _set_volume_with_retry(
+        self,
+        source_name: str,
+        volume_db: float,
+        max_retries: int = 3,
+        verify: bool = True,
+    ) -> bool:
         """设置音量并验证，失败重试。
 
         Args:
@@ -727,7 +933,7 @@ class ObsDirector:
         for attempt in range(max_retries):
             receipt = self.client.call("SetInputVolume", {
                 "inputName": source_name,
-                "volumeDb": volume_db
+                "inputVolumeDb": volume_db
             })
             if receipt.accepted:
                 if verify:
@@ -737,7 +943,10 @@ class ObsDirector:
                         actual_db = status.get("inputVolumeDb")
                         tol = _tolerance(volume_db)
                         if actual_db is not None and abs(actual_db - volume_db) > tol:
-                            print(f"[ObsDirector] Volume mismatch: target={volume_db}dB, actual={actual_db}dB (tol={tol}dB), retry {attempt+1}/{max_retries}")
+                            print(
+                                f"[ObsDirector] Volume mismatch: target={volume_db}dB, "
+                                f"actual={actual_db}dB (tol={tol}dB), retry {attempt+1}/{max_retries}"
+                            )
                             if attempt < max_retries - 1:
                                 time.sleep(0.01)
                                 continue
@@ -746,11 +955,35 @@ class ObsDirector:
                 return True
             if attempt < max_retries - 1:
                 time.sleep(0.01)
-        print(f"[ObsDirector] WARNING: SetInputVolume failed for {source_name} to {volume_db}dB after {max_retries} attempts")
+        print(
+            f"[ObsDirector] WARNING: SetInputVolume failed for {source_name} "
+            f"to {volume_db}dB after {max_retries} attempts"
+        )
         return False
 
-    def _switch_dual_buffer(self, clip_path: str) -> ObsReceipt:
-        """Restart the newly visible media input before retiring the previous one."""
+    def _switch_dual_buffer(
+        self,
+        clip_path: str,
+        *,
+        target_volume_db: float | None = None,
+        old_volume_db: float | None = None,
+    ) -> ObsReceipt:
+        """Restart the newly visible media input before retiring the previous one.
+
+        P2: 使用配置的 transition_type 和 transition_duration_ms
+        """
+        eff_target = (
+            float(target_volume_db)
+            if target_volume_db is not None
+            else (-60.0 if self.video_muted else 0.0)
+        )
+        eff_old = (
+            float(old_volume_db)
+            if old_volume_db is not None
+            else (-60.0 if self.video_muted else 0.0)
+        )
+        both_muted = eff_target <= -59.5 and eff_old <= -59.5
+
         on_air = self.ensure_on_air_visible()
         if not on_air.accepted:
             return on_air
@@ -764,13 +997,25 @@ class ObsDirector:
         old_source = self.slots[old]
         new_source = self.slots[slot]
 
+        # P2: 设置 OBS 场景过渡效果（在切换前应用）
+        self._set_scene_transition(self.transition_type, self.transition_duration_ms)
+
         reset = self.reset_dissolve(new_source)
         if not reset.accepted:
             return reset
         layered = self._keep_below(new_source, old_source)
         if not layered.accepted:
             return layered
-        self._set_volume_with_retry(new_source, -60.0, verify=True)
+        # 切换前强制把新源锁定到画布边界：场景集合恢复、手动调整或先前
+        # SetSceneItemTransform 失败都可能留下 OBS_BOUNDS_NONE / 固定 scale，
+        # 使竖屏素材只占画布一角（表现为推流画面非 9:16）。
+        fitted = self.ensure_slot_fit_canvas(new_source)
+        if not fitted.accepted:
+            print(f"[ObsDirector] WARNING: fit canvas failed for {new_source}: {fitted.detail}")
+        if self.video_muted or eff_target <= -59.5:
+            self._enforce_video_mute(new_source, verify=True)
+        else:
+            self._set_volume_with_retry(new_source, -60.0, verify=True)
         shown = self.set_slot_visible(new_source, True)
         if not shown.accepted:
             return shown
@@ -797,48 +1042,294 @@ class ObsDirector:
             self.set_slot_visible(new_source, False)
             return ObsReceipt(False, f"OBS media cursor did not advance: {new_source}")
 
-        # At EOF there is no outgoing audio to fade. Do not hold the old frame
-        # while we send and read back multiple volume commands.
-        try:
-            old_state = self.client.query_uncached(
-                "GetMediaInputStatus", {"inputName": old_source}
-            ).get("mediaState")
-        except (ObsUnavailable, OSError, RuntimeError):
-            old_state = None
-        if old_state != MEDIA_ENDED:
-            self._crossfade_audio(old, slot)
+        if both_muted:
+            # 新旧视频均静音（-60dB）：完全跳过 _crossfade_audio()，省掉 24+ 次 WS 往返且绝不拉回 0dB
+            if self.video_muted:
+                self._enforce_video_mute(new_source, verify=False)
+                self._enforce_video_mute(old_source, verify=False)
+            else:
+                self._set_volume_with_retry(new_source, eff_target, verify=False)
+                self._set_volume_with_retry(old_source, eff_old, verify=False)
         else:
-            self._set_volume_with_retry(new_source, 0.0, verify=False)
+            # At EOF there is no outgoing audio to fade. Do not hold the old frame
+            # while we send and read back multiple volume commands.
+            try:
+                old_state = self.client.query_uncached(
+                    "GetMediaInputStatus", {"inputName": old_source}
+                ).get("mediaState")
+            except (ObsUnavailable, OSError, RuntimeError):
+                old_state = None
+            if old_state != MEDIA_ENDED:
+                self._crossfade_audio(old, slot, old_start_db=eff_old, new_target_db=eff_target)
+            else:
+                if self.video_muted or eff_target <= -59.5:
+                    self._enforce_video_mute(new_source, verify=False)
+                else:
+                    self._set_volume_with_retry(new_source, eff_target, verify=False)
         faded = self._dissolve_out(old_source)
         hidden = self.set_slot_visible(old_source, False)
         if not hidden.accepted:
             restored = self._set_dissolve_opacity(old_source, 1.0) if faded else ObsReceipt(True, "")
             if restored.accepted and self.set_slot_visible(old_source, True).accepted:
                 self.set_slot_visible(new_source, False)
-                self._set_volume_with_retry(old_source, 0.0)
+                if self.video_muted or eff_old <= -59.5:
+                    self._enforce_video_mute(old_source, verify=False)
+                else:
+                    self._set_volume_with_retry(old_source, eff_old)
             return hidden
+        # 旧槽隐藏后立刻下发 MEDIA_PAUSE，避免 A/B 双解码器长期并行占用 OBS CPU
+        try:
+            self.client.call("TriggerMediaInputAction", {
+                "inputName": old_source, "mediaAction": MEDIA_PAUSE,
+            })
+        except (ObsUnavailable, OSError, RuntimeError):
+            pass
         self.active = slot
         return ObsReceipt(True, f"A/B switch -> {new_source}")
 
-    def _switch_single_buffer(self, clip_path: str) -> ObsReceipt:
+    def _switch_single_buffer(
+        self,
+        clip_path: str,
+        *,
+        target_volume_db: float | None = None,
+    ) -> ObsReceipt:
         """单缓冲回退：SetInputSettings + RESTART（会重建解码器，有黑帧风险）。
 
         修复：显式设置音量归一化，避免素材间音量差异。
         """
+        eff_target = (
+            float(target_volume_db)
+            if target_volume_db is not None
+            else (-60.0 if self.video_muted else 0.0)
+        )
         receipt = self.client.call("SetInputSettings", {
             "inputName": self.media_source,
             "inputSettings": {"local_file": clip_path, "looping": False, "clear_on_media_end": False},
         })
         if not receipt.accepted:
             return receipt
-        # 单缓冲切换前显式设置音量 0dB，确保新片段以标准音量开始
-        self.client.call("SetInputVolume", {"inputName": self.media_source, "volumeDb": 0.0})
+        self.ensure_slot_fit_canvas(self.media_source)
+        if self.video_muted or eff_target <= -59.5:
+            self._enforce_video_mute(self.media_source, verify=False)
+        else:
+            # 单缓冲切换前显式设置目标音量，确保新片段以指定音量开始
+            self.client.call("SetInputVolume", {"inputName": self.media_source, "inputVolumeDb": eff_target})
         action = self.client.call("TriggerMediaInputAction", {
             "inputName": self.media_source, "mediaAction": MEDIA_RESTART})
         if not action.accepted:
             return action
         return ObsReceipt(True,
                           f"single-buffer switch (RESTART) -> {self.media_source}")
+
+    def _enforce_video_mute(self, source_name: str, *, verify: bool = False) -> None:
+        """强制视频槽静音并压低音量至 -60.0 dB。"""
+        self.client.call("SetInputMute", {"inputName": source_name, "inputMuted": True})
+        self._set_volume_with_retry(source_name, -60.0, verify=verify)
+
+    def _load_media_and_seek(
+        self,
+        source_name: str,
+        file_path: str,
+        *,
+        muted: bool,
+        volume_db: float,
+        cursor_ms: int = 0,
+        duration_ms: int = 0,
+        looping: bool = False,
+        sleep_fn: Callable[[float], None] | None = None,
+        timeout_s: float = _SWITCH_PLAY_TIMEOUT,
+        poll_interval_s: float = _PREWARM_POLL_INTERVAL,
+    ) -> ObsReceipt:
+        """加载媒体文件、设置静音/音量、重启并有界等待 PLAYING 后再 seek。"""
+        sleep = sleep_fn if sleep_fn is not None else time.sleep
+        settings_receipt = self.client.call("SetInputSettings", {
+            "inputName": source_name,
+            "inputSettings": {
+                "local_file": file_path,
+                "looping": bool(looping),
+                "clear_on_media_end": False,
+                "close_when_inactive": False,
+                "restart_on_activate": False,
+            },
+        })
+        if not settings_receipt.accepted:
+            return settings_receipt
+
+        mute_receipt = self.client.call("SetInputMute", {
+            "inputName": source_name,
+            "inputMuted": bool(muted),
+        })
+        if not mute_receipt.accepted:
+            return mute_receipt
+
+        vol_receipt = self.client.call("SetInputVolume", {
+            "inputName": source_name,
+            "inputVolumeDb": float(volume_db),
+        })
+        if not vol_receipt.accepted:
+            return vol_receipt
+
+        restart_receipt = self.client.call("TriggerMediaInputAction", {
+            "inputName": source_name,
+            "mediaAction": MEDIA_RESTART,
+        })
+        if not restart_receipt.accepted:
+            return restart_receipt
+
+        max_attempts = (
+            max(1, int(round(timeout_s / poll_interval_s)) + 1)
+            if poll_interval_s > 0
+            else 1
+        )
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        playing = False
+        for attempt in range(max_attempts):
+            try:
+                status = self.client.query_uncached("GetMediaInputStatus", {"inputName": source_name})
+                if status.get("mediaState") == MEDIA_PLAYING:
+                    playing = True
+                    break
+            except (ObsUnavailable, OSError, RuntimeError):
+                pass
+            if attempt >= max_attempts - 1 or time.monotonic() >= deadline:
+                break
+            sleep(poll_interval_s)
+
+        if not playing:
+            return ObsReceipt(False, f"OBS media did not reach PLAYING: {source_name}")
+
+        if cursor_ms > 0:
+            capped_cursor = (
+                min(int(cursor_ms), max(0, int(duration_ms) - 250))
+                if duration_ms > 0
+                else int(cursor_ms)
+            )
+            cursor_receipt = self.client.call("SetMediaInputCursor", {
+                "inputName": source_name,
+                "mediaCursor": capped_cursor,
+            })
+            if not cursor_receipt.accepted:
+                return cursor_receipt
+
+        return ObsReceipt(True, f"media playing -> {source_name}")
+
+    def load_and_play_audio(
+        self,
+        source_name: str,
+        file_path: str,
+        *,
+        volume_db: float = 0.0,
+        cursor_ms: int = 0,
+        duration_ms: int = 0,
+        looping: bool = False,
+        sleep_fn: Callable[[float], None] | None = None,
+        timeout_s: float = _SWITCH_PLAY_TIMEOUT,
+        poll_interval_s: float = _PREWARM_POLL_INTERVAL,
+    ) -> ObsReceipt:
+        """在独立音频源加载并播放音频，必要时等待 PLAYING 后对齐游标。"""
+        return self._load_media_and_seek(
+            source_name,
+            file_path,
+            muted=False,
+            volume_db=volume_db,
+            cursor_ms=cursor_ms,
+            duration_ms=duration_ms,
+            looping=looping,
+            sleep_fn=sleep_fn,
+            timeout_s=timeout_s,
+            poll_interval_s=poll_interval_s,
+        )
+
+    def load_video_and_seek(
+        self,
+        slot_or_source: int | str,
+        file_path: str,
+        *,
+        cursor_ms: int = 0,
+        duration_ms: int = 0,
+        looping: bool = False,
+        sleep_fn: Callable[[float], None] | None = None,
+        timeout_s: float = _SWITCH_PLAY_TIMEOUT,
+        poll_interval_s: float = _PREWARM_POLL_INTERVAL,
+    ) -> ObsReceipt:
+        """在视频槽加载视频并对齐游标，同时强制保持静音（-60.0 dB + mute）。"""
+        if isinstance(slot_or_source, int) and not isinstance(slot_or_source, bool):
+            if not (0 <= slot_or_source < len(self.slots)):
+                raise ValueError(f"invalid video slot: {slot_or_source}")
+            source_name = self.slots[slot_or_source]
+        else:
+            source_name = str(slot_or_source)
+
+        receipt = self._load_media_and_seek(
+            source_name,
+            file_path,
+            muted=True,
+            volume_db=-60.0,
+            cursor_ms=cursor_ms,
+            duration_ms=duration_ms,
+            looping=looping,
+            sleep_fn=sleep_fn,
+            timeout_s=timeout_s,
+            poll_interval_s=poll_interval_s,
+        )
+        if receipt.accepted and source_name in self.slots:
+            self.loaded[self.slots.index(source_name)] = file_path
+        if receipt.accepted:
+            self.ensure_slot_fit_canvas(source_name)
+        return receipt
+
+    def set_audio_volume(
+        self,
+        source_name: str,
+        volume_db: float,
+        *,
+        fade_ms: int = 0,
+        steps: int = _FADE_STEPS,
+        sleep_fn: Callable[[float], None] | None = None,
+    ) -> ObsReceipt:
+        """设置音频源音量（dB），fade_ms > 0 时分步插值平滑过渡。"""
+        target_db = float(volume_db)
+        if fade_ms <= 0:
+            return self.client.call("SetInputVolume", {
+                "inputName": source_name,
+                "inputVolumeDb": target_db,
+            })
+
+        sleep = sleep_fn if sleep_fn is not None else time.sleep
+        start_db = target_db
+        try:
+            status = self.client.query_uncached("GetInputVolume", {"inputName": source_name})
+            actual_db = status.get("inputVolumeDb")
+            if isinstance(actual_db, (int, float)) and not isinstance(actual_db, bool):
+                start_db = float(actual_db)
+        except (ObsUnavailable, OSError, RuntimeError, AttributeError):
+            start_db = target_db
+
+        step_count = max(1, int(steps))
+        step_sleep_s = (fade_ms / 1000.0) / step_count
+        for i in range(1, step_count + 1):
+            if i == step_count:
+                step_db = target_db
+            else:
+                t = i / step_count
+                step_db = round(start_db + (target_db - start_db) * t, 2)
+            receipt = self.client.call("SetInputVolume", {
+                "inputName": source_name,
+                "inputVolumeDb": step_db,
+            })
+            if not receipt.accepted:
+                return receipt
+            if i < step_count:
+                sleep(step_sleep_s)
+
+        return ObsReceipt(True, f"set_audio_volume: {source_name} -> {target_db}dB")
+
+    def mute_audio_source(self, source_name: str, muted: bool) -> ObsReceipt:
+        """静音或取消静音指定音频源。"""
+        return self.client.call("SetInputMute", {
+            "inputName": source_name,
+            "inputMuted": bool(muted),
+        })
 
     def switch_to_scene(self, scene: str) -> ObsReceipt:
         return self.client.call("SetCurrentProgramScene", {"sceneName": scene})

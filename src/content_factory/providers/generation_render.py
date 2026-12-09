@@ -15,12 +15,9 @@ from shared_core.provider_ports import AudioArtifact, Script, VideoArtifact
 from shared_core.unified_spec import Spec
 
 from ._ffmpeg import fps as _fps
-from ._ffmpeg import loudnorm_filter
-from ._ffmpeg import loudnorm_two_pass_first
-from ._ffmpeg import loudnorm_two_pass_second
+from ._ffmpeg import loudnorm_filter, loudnorm_two_pass_first, loudnorm_two_pass_second, sha256_file
 from ._ffmpeg import probe as _probe
 from ._ffmpeg import run as _run
-from ._ffmpeg import sha256_file
 
 
 class GenerationRender:
@@ -138,8 +135,8 @@ class GenerationRender:
         1. 第一遍：只处理音频输入，运行 loudnorm 分析，获取 measured 参数
         2. 第二遍：视频 + 音频合并编码，应用 measured 参数的 loudnorm
         """
-        import subprocess
         import json
+        import subprocess
 
         # 创建临时音频文件用于第一遍分析
         temp_audio = output_path.with_suffix(".temp_audio.aac")
@@ -166,8 +163,10 @@ class GenerationRender:
 
             if measured_json is None:
                 # 兜底：使用单遍 linear 模式
-                print(f"[GenerationRender] WARNING: Failed to parse loudnorm JSON, fallback to linear mode")
-                self._render_single_pass(video_input, audio_input, video_encode_args, audio_encode_args, output_path, shortest)
+                print("[GenerationRender] WARNING: Failed to parse loudnorm JSON, fallback to linear mode")
+                self._render_single_pass(
+                    video_input, audio_input, video_encode_args, audio_encode_args, output_path, shortest
+                )
                 return
 
             # 第二遍：视频 + 音频合并，应用 measured 参数
@@ -175,8 +174,8 @@ class GenerationRender:
                 audio_input[1],  # input path
                 str(output_path),  # output path
                 measured_json,
-                **dict(zip(video_encode_args[::2], video_encode_args[1::2])),
-                **dict(zip(audio_encode_args[::2], audio_encode_args[1::2])),
+                **dict(zip(video_encode_args[::2], video_encode_args[1::2], strict=False)),
+                **dict(zip(audio_encode_args[::2], audio_encode_args[1::2], strict=False)),
             )
             # 添加视频输入和 shortest
             final_argv = ["-hide_banner", "-loglevel", "error", "-y"]

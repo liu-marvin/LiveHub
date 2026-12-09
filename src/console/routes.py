@@ -56,12 +56,16 @@ class _Rule:
 # （D-B12：重试会抬高 B 侧 REQ/BND 的 hit_count）。
 _RULES: tuple[_Rule, ...] = (
     _Rule("/api/stream/status", "B"),                      # 强制 B（生成/推流）
+    _Rule("/api/stream/start", "B"),
+    _Rule("/api/stream/force_next", "B"),
     _Rule("/api/stream/play", "B"),
     _Rule("/api/stream/stop", "B"),
+    _Rule("/api/dyhub/register", "B"),                      # DyHub 房间切换 webhook 重注册（写）
     _Rule("/api/mode", "B"),
     _Rule("/api/bundle/import", "B"),                       # 强制 B (18)
     _Rule("/api/bundle/rollback", "B"),                     # 强制 B (20)
     _Rule("/api/scene/switch", "B"),                        # 场景切换（写）
+    _Rule("/api/scene/", "B"),                              # 场景配置等子路由（如 PATCH /api/scene/{scene}/config）
     _Rule("/api/scenes", "B", allow_retry=True),            # 场景注册表（读）
     _Rule("/api/material/scenes", "B", allow_retry=True),   # 素材导入场景配置（读）
     _Rule("/api/material/import", "B"),                     # 素材导入（写）

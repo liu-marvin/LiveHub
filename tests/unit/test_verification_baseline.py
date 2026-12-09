@@ -84,7 +84,7 @@ def test_ab_switch_call_order() -> None:
                         "mediaCursor": self.cursors.get(source, 0)}
             if op == "SetInputVolume":
                 source = payload.get("inputName") if payload else "媒体-A"
-                vol = payload.get("volumeDb", 0.0) if payload else 0.0
+                vol = payload.get("inputVolumeDb", 0.0) if payload else 0.0
                 if source in self.volumes:
                     self.volumes[source] = vol
             if op == "TriggerMediaInputAction":
@@ -111,8 +111,14 @@ def test_ab_switch_call_order() -> None:
                 return {"scenes": [{"sceneName": "AI_LIVE"}, {"sceneName": "SAFE"}]}
             if op == "GetSceneItemList":
                 return {"sceneItems": [
-                    {"sourceName": "媒体-A", "sceneItemId": 1, "sceneItemIndex": 0, "sourceType": "OBS_SOURCE_TYPE_INPUT", "sceneItemEnabled": True},
-                    {"sourceName": "媒体-B", "sceneItemId": 2, "sceneItemIndex": 1, "sourceType": "OBS_SOURCE_TYPE_INPUT", "sceneItemEnabled": True},
+                    {
+                        "sourceName": "媒体-A", "sceneItemId": 1, "sceneItemIndex": 0,
+                        "sourceType": "OBS_SOURCE_TYPE_INPUT", "sceneItemEnabled": True,
+                    },
+                    {
+                        "sourceName": "媒体-B", "sceneItemId": 2, "sceneItemIndex": 1,
+                        "sourceType": "OBS_SOURCE_TYPE_INPUT", "sceneItemEnabled": True,
+                    },
                 ]}
             if op == "GetMediaInputStatus":
                 source = payload.get("inputName", "媒体-A") if payload else "媒体-A"
@@ -126,6 +132,10 @@ def test_ab_switch_call_order() -> None:
                 return {"filters": []}
             if op == "GetInputSettings":
                 return {"inputSettings": {"local_file": "clips/a.mp4"}}
+            if op == "GetVideoSettings":
+                return {"baseWidth": 1080, "baseHeight": 1920}
+            if op == "GetSceneTransitionList":
+                return {}
             raise AssertionError(f"unexpected query: {op}")
 
         # 新增：uncached 查询接口，用于关键时序验证

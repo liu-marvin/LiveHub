@@ -52,11 +52,21 @@ class FakeObs:
         if op == "GetSceneList":
             return {"scenes": [{"sceneName": "AI_LIVE"}, {"sceneName": "SAFE"}]}
         if op == "GetSceneItemList":
-            scene_name = (payload or {}).get("sceneName", "AI_LIVE")
+            (payload or {}).get("sceneName", "AI_LIVE")
             return {"sceneItems": [
                 {"sourceName": "媒体", "sceneItemId": 3, "sceneItemEnabled": True},
-                {"sourceName": "媒体-A", "sceneItemId": 1, "sourceType": "OBS_SOURCE_TYPE_INPUT", "sceneItemEnabled": True},
-                {"sourceName": "媒体-B", "sceneItemId": 2, "sourceType": "OBS_SOURCE_TYPE_INPUT", "sceneItemEnabled": True},
+                {
+                    "sourceName": "媒体-A",
+                    "sceneItemId": 1,
+                    "sourceType": "OBS_SOURCE_TYPE_INPUT",
+                    "sceneItemEnabled": True,
+                },
+                {
+                    "sourceName": "媒体-B",
+                    "sceneItemId": 2,
+                    "sourceType": "OBS_SOURCE_TYPE_INPUT",
+                    "sceneItemEnabled": True,
+                },
             ]}
         if op == "GetSourceFilterList":
             return {"filters": []}
@@ -64,6 +74,14 @@ class FakeObs:
             return {"mediaState": "OBS_MEDIA_STATE_PLAYING"}
         if op == "GetInputSettings":
             return {"inputSettings": {"local_file": "/fake/path.mp4"}}
+        if op == "GetInputMute":
+            return {"inputMuted": True}
+        if op == "GetInputVolume":
+            return {"inputVolumeDb": -60.0}
+        if op == "GetVideoSettings":
+            return {"baseWidth": 1080, "baseHeight": 1920}
+        if op == "GetSceneTransitionList":
+            return {}
         raise AssertionError(f"unexpected query: {op}")
 
     def query_uncached(self, op: str, payload: dict | None = None) -> dict:
@@ -104,7 +122,16 @@ class FakeV5:
             self.streaming = True
         if op == "StopStream":
             self.streaming = False
+        if op == "GetMediaInputStatus":
+            return {"requestStatus": {"result": 100}, "responseData": {"mediaState": "OBS_MEDIA_STATE_PLAYING"}}
+        if op == "GetInputMute":
+            return {"requestStatus": {"result": 100}, "responseData": {"inputMuted": True}}
+        if op == "GetInputVolume":
+            return {"requestStatus": {"result": 100}, "responseData": {"inputVolumeDb": -60.0}}
         return {"requestStatus": {"result": 100}, "responseData": {}}
+
+    def uncached_call(self, op: str, payload: dict | None = None) -> dict:
+        return self.call(op, payload)
 
     def invalidate_cache(self, op: str | None = None, payload: dict | None = None) -> None:
         pass
@@ -180,10 +207,9 @@ def test_clip_path_no_active_or_version(tmp_path):
 # ---------------------------------------------------------------- D2 -------
 
 def test_play_writes_media_source_and_starts_obs_stream(tmp_path, monkeypatch):
+    """obs_pipe_off 时 play() 无操作跳过；start_streaming() 才写入静音视频槽并开播。"""
     root = _make_bundle(tmp_path, [{"clip_id": "c1", "media": "clips/c1.mp4"}])
     (root / "clips" / "c1.mp4").write_bytes(b"mp4")
-    # 禁用双缓冲以兼容原测试断言（单缓冲模式）
-    # 需要打桩模块级常量，因为它们在导入时读取环境变量
     monkeypatch.setattr(obs_client, "MEDIA_SOURCE_A", "媒体")
     monkeypatch.setattr(obs_client, "MEDIA_SOURCE_B", "媒体")
     monkeypatch.setenv("OBS_MEDIA_SOURCE_A", "媒体")
@@ -191,24 +217,36 @@ def test_play_writes_media_source_and_starts_obs_stream(tmp_path, monkeypatch):
     fake = FakeObs()
     _install_fake(monkeypatch, fake)
 
-    result = streamer.play("c1", tmp_path, {"bundle_version": "v-test"}, "r1")
+    skipped = streamer.play("c1", tmp_path, {"bundle_version": "v-test"}, "r0")
+    assert skipped == {"accepted": True, "skipped": "obs_pipe_off"}
+    assert fake.calls == []
+
+    result = streamer.start_streaming("c1", tmp_path, {"bundle_version": "v-test"}, "r1")
     assert result["accepted"] is True
-    assert result["source"] == obs_client.MEDIA_SOURCE
+    assert result["obs_pipe_state"] == "OBS_STREAMING"
     assert ("StartStream", {}) in fake.calls
-    assert any(op == "SetInputSettings" and
-               payload["inputSettings"]["local_file"] == str(root / "clips" / "c1.mp4")
-               for op, payload in fake.calls)
+    assert any(
+        op == "SetInputSettings"
+        and payload["inputSettings"]["local_file"] == str(root / "clips" / "c1.mp4")
+        for op, payload in fake.calls
+    )
+    assert any(
+        op == "SetInputMute" and payload.get("inputMuted") is True
+        for op, payload in fake.calls
+    )
     assert "secret" not in json.dumps(result, ensure_ascii=False)
     assert streamer.snapshot()["streaming"] is True
 
 
 def test_play_uses_configured_scene(tmp_path, monkeypatch):
+    """start_streaming 切换 SCENE_AI_LIVE；play() 本身不再隐式切换场景或开播。"""
     root = _make_bundle(tmp_path, [{"clip_id": "c1", "media": "clips/c1.mp4"}])
     (root / "clips" / "c1.mp4").write_bytes(b"mp4")
     fake = FakeObs(streaming=True)
     _install_fake(monkeypatch, fake)
 
-    streamer.play("c1", tmp_path, {"bundle_version": "v-test"}, "r2")
+    result = streamer.start_streaming("c1", tmp_path, {"bundle_version": "v-test"}, "r2")
+    assert result["accepted"] is True
     assert ("SetCurrentProgramScene", {"sceneName": obs_client.SCENE_AI_LIVE}) in fake.calls
 
 
@@ -220,10 +258,10 @@ def test_supervise_restarts_obs_stream_bounded(tmp_path, monkeypatch):
     fake = FakeObs(streaming=False)
     _install_fake(monkeypatch, fake)
     active = {"bundle_version": "v-test"}
-    streamer.play("c1", tmp_path, active, "r3")
+    assert streamer.start_streaming("c1", tmp_path, active, "r3")["accepted"] is True
 
     for expected in (1, 2, 3):
-        fake.streaming = False  # simulate OBS stream dropping after each restart
+        fake.streaming = False
         streamer.supervise(tmp_path, lambda: active)
         assert streamer._RUNTIME.restart_count == expected
     fake.streaming = False
@@ -237,7 +275,7 @@ def test_manual_play_resets_restart_budget(tmp_path, monkeypatch):
     (root / "clips" / "c1.mp4").write_bytes(b"mp4")
     _install_fake(monkeypatch, FakeObs())
     active = {"bundle_version": "v-test"}
-    streamer.play("c1", tmp_path, active, "r4")
+    assert streamer.start_streaming("c1", tmp_path, active, "r4")["accepted"] is True
     streamer._RUNTIME.restart_count = 3
     streamer.play("c1", tmp_path, active, "restart-x", is_restart=True)
     assert streamer._RUNTIME.restart_count == 3
@@ -252,14 +290,14 @@ def test_play_without_obs_stream_service_fails_loud(tmp_path, monkeypatch):
     (root / "clips" / "c1.mp4").write_bytes(b"mp4")
     fake = FakeObs(service=False)
     _install_fake(monkeypatch, fake)
-    # 清除缓存并重新加载（使用 service=False 的 fake）
     streamer.refresh_stream_service_cache()
 
-    result = streamer.play("c1", tmp_path, {"bundle_version": "v-test"}, "r6")
+    result = streamer.start_streaming("c1", tmp_path, {"bundle_version": "v-test"}, "r6")
     assert result["accepted"] is False
     assert "OBS stream service is not configured" in result["error"]
     snap = streamer.snapshot()
     assert snap["streaming"] is False and snap["mode"] == "unconfigured"
+    assert snap["obs_pipe_state"] == "OBS_OFF"
 
 
 def test_manual_stop_prevents_supervisor_restart(tmp_path, monkeypatch):
@@ -305,29 +343,35 @@ def test_unknown_obs_stream_status_does_not_restart(tmp_path, monkeypatch):
     assert streamer._RUNTIME.restart_count == 0
 
 
-def test_media_end_rotates_three_clips_without_events(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
+def test_media_end_dispatches_ended_clip_to_scheduler(tmp_path, monkeypatch):
+    """watch_media 仅作健康巡检：锁外查询 OBS，不再通过 _CLIP_ENDED_HOOK 驱动调度。"""
     clips = ("c1", "c2", "c3")
     root = _make_bundle(tmp_path, [
         {"clip_id": clip, "media": f"clips/{clip}.mp4"} for clip in clips
     ])
+    streamer.set_obs_pipe_enabled(True)
     monkeypatch.setattr(streamer, "_get_director", lambda: SimpleNamespace(dual_buffer=False))
-    monkeypatch.setattr(streamer, "_READ", SimpleNamespace(
-        query_uncached=lambda *_: {"mediaState": streamer.MEDIA_ENDED}
-    ))
-    streamer._RUNTIME.current_clip = streamer._RUNTIME.last_clip_id = clips[0]
-    switches = []
 
-    def switch(clip, *_):
-        switches.append(clip)
-        streamer._RUNTIME.current_clip = clip
-        return {"accepted": True}
+    lock_acquired_during_query = []
 
-    monkeypatch.setattr(streamer, "switch_clip", switch)
-    for _ in clips:
+    def query_uncached(*_args):
+        # _RUNTIME.lock 在调用前必须已释放
+        acquired = streamer._RUNTIME.lock.acquire(blocking=False)
+        lock_acquired_during_query.append(acquired)
+        if acquired:
+            streamer._RUNTIME.lock.release()
+        return {"mediaState": streamer.MEDIA_ENDED}
+
+    monkeypatch.setattr(streamer, "_READ", SimpleNamespace(query_uncached=query_uncached))
+    monkeypatch.setattr(streamer, "switch_clip", lambda *_args, **_kwargs:
+                        pytest.fail("watch_media must not switch clips directly"))
+    assert not hasattr(streamer, "_CLIP_ENDED_HOOK")
+
+    for clip in clips:
+        streamer._RUNTIME.current_clip = streamer._RUNTIME.last_clip_id = clip
         streamer.watch_media(root.parent, {"bundle_version": "v-test"})
-    assert switches == ["c2", "c3", "c1"]
+
+    assert lock_acquired_during_query == [True, True, True]
 
 
 @pytest.mark.parametrize("cursor", [0, 4231, -1, None, True])
@@ -409,35 +453,39 @@ def test_ab_handoff_holds_on_air_slot_until_standby_advances(monkeypatch, advanc
         assert calls[-1][1]["sceneItemEnabled"] is False
 
 
-def test_watch_preloads_standby_before_eof_without_switching(tmp_path, monkeypatch):
+def test_watch_near_end_does_not_preload_or_switch(tmp_path, monkeypatch):
     root = _make_bundle(tmp_path, [
         {"clip_id": "c1", "media": "clips/c1.mp4"},
         {"clip_id": "c2", "media": "clips/c2.mp4"},
     ])
-    path = root / "clips" / "c2.mp4"
-    path.write_bytes(b"mp4")
     prepares = []
+    visible = []
+
+    def ensure_visible() -> obs_client.ObsReceipt:
+        visible.append(True)
+        return obs_client.ObsReceipt(True, "ok")
+
     director = SimpleNamespace(
         dual_buffer=True, slots=("A", "B"), active=0, loaded={},
         standby=lambda: 1,
-        ensure_on_air_visible=lambda: obs_client.ObsReceipt(True, "ok"),
+        ensure_on_air_visible=ensure_visible,
+        prepare=lambda filename: prepares.append(filename) or obs_client.ObsReceipt(True, "ok"),
     )
-
-    def prepare(filename):
-        prepares.append(filename)
-        director.loaded[1] = filename
-        return obs_client.ObsReceipt(True, "ok")
-
-    director.prepare = prepare
     monkeypatch.setattr(streamer, "_get_director", lambda: director)
     monkeypatch.setattr(streamer, "_READ", SimpleNamespace(query_uncached=lambda *_: {
         "mediaState": streamer.MEDIA_PLAYING, "mediaCursor": 13900, "mediaDuration": 15000,
     }))
-    monkeypatch.setattr(streamer, "switch_clip", lambda *_: pytest.fail("must wait for EOF"))
+    monkeypatch.setattr(streamer, "switch_clip", lambda *_args, **_kwargs:
+                        pytest.fail("near-end must not switch clips"))
+    assert not hasattr(streamer, "_CLIP_ENDED_HOOK")
+    streamer.set_obs_pipe_enabled(True)
     streamer._RUNTIME.current_clip = streamer._RUNTIME.last_clip_id = "c1"
+
     for _ in range(2):
         streamer.watch_media(root.parent, {"bundle_version": "v-test"})
-    assert prepares == [str(path)]
+
+    assert prepares == []
+    assert visible == [True, True]
     assert streamer._RUNTIME.current_clip == "c1"
 
 
@@ -453,3 +501,143 @@ def test_incoming_dissolve_filter_is_reset(monkeypatch):
         "sourceName": "媒体-B", "filterName": "LiveHub A/B Dissolve",
         "filterSettings": {"opacity": 1.0}, "overlay": True,
     })
+
+
+# ---------------------------------------------------------------- M2B ------
+
+def test_apply_transition_skips_when_obs_pipe_off(monkeypatch):
+    fake = FakeObs()
+    _install_fake(monkeypatch, fake)
+    res = streamer.apply_transition("crossfade", duration_ms=400, fade_out=True)
+    assert res == {"accepted": True, "skipped": "obs_pipe_off"}
+    assert fake.calls == []
+
+
+def test_apply_transition_sets_transition_and_optional_fade_out(monkeypatch):
+    fake = FakeObs(streaming=True)
+    _install_fake(monkeypatch, fake)
+    monkeypatch.setattr(obs_client.time, "sleep", lambda _s: None)
+    streamer.set_obs_pipe_enabled(True)
+
+    res_no_fade = streamer.apply_transition("crossfade", duration_ms=300, fade_out=False)
+    assert res_no_fade == {
+        "accepted": True,
+        "transition": "crossfade",
+        "duration_ms": 300,
+        "fade_out": False,
+    }
+    assert ("SetCurrentSceneTransition", {"transitionName": "Fade"}) in fake.calls
+    assert ("SetCurrentSceneTransitionDuration", {"transitionDuration": 300}) in fake.calls
+    assert not any(
+        op == "SetInputVolume" and p.get("inputName") == streamer.BGM_AUDIO_SOURCE
+        for op, p in fake.calls
+    )
+
+    fake.calls.clear()
+    # 让 GetInputVolume 返回 0.0 以便观察 fade_out 向 -60.0 dB 插值
+    monkeypatch.setattr(fake, "query_uncached", lambda op, payload=None: (
+        {"inputVolumeDb": 0.0} if op == "GetInputVolume" else fake.query(op, payload)
+    ))
+    res_fade = streamer.apply_transition("camera_switch", duration_ms=200, fade_out=True)
+    assert res_fade == {
+        "accepted": True,
+        "transition": "camera_switch",
+        "duration_ms": 200,
+        "fade_out": True,
+    }
+    assert ("SetCurrentSceneTransition", {"transitionName": "Cut"}) in fake.calls
+    assert ("SetCurrentSceneTransitionDuration", {"transitionDuration": 200}) in fake.calls
+    vol_calls = [
+        p for op, p in fake.calls
+        if op == "SetInputVolume" and p.get("inputName") == streamer.BGM_AUDIO_SOURCE
+    ]
+    assert vol_calls
+    assert vol_calls[-1]["inputVolumeDb"] == -60.0
+
+
+def test_apply_transition_handles_rejection_and_exception(monkeypatch):
+    _install_fake(monkeypatch, FakeObs(streaming=True))
+    streamer.set_obs_pipe_enabled(True)
+
+    # 1. 转场设置被拒绝
+    bad_director = SimpleNamespace(
+        _set_scene_transition=lambda _t, _d: obs_client.ObsReceipt(False, "transition failed"),
+        set_audio_volume=lambda *_a, **_kw: obs_client.ObsReceipt(True, "ok"),
+    )
+    monkeypatch.setattr(streamer, "_get_director", lambda: bad_director)
+    res1 = streamer.apply_transition("crossfade", duration_ms=500, fade_out=True)
+    assert res1 == {"accepted": False, "error": "transition failed"}
+    assert streamer.snapshot()["last_error"] == "transition failed"
+
+    # 2. BGM 淡出被拒绝
+    bad_fade_director = SimpleNamespace(
+        _set_scene_transition=lambda _t, _d: obs_client.ObsReceipt(True, "ok"),
+        set_audio_volume=lambda *_a, **_kw: obs_client.ObsReceipt(False, "fade rejected"),
+    )
+    monkeypatch.setattr(streamer, "_get_director", lambda: bad_fade_director)
+    res2 = streamer.apply_transition("crossfade", duration_ms=500, fade_out=True)
+    assert res2 == {"accepted": False, "error": "fade rejected"}
+    assert streamer.snapshot()["last_error"] == "fade rejected"
+
+    # 3. 抛出 ObsUnavailable / RuntimeError 等异常
+    def raise_err():
+        raise obs_client.ObsUnavailable("obs offline")
+
+    monkeypatch.setattr(streamer, "_get_director", raise_err)
+    res3 = streamer.apply_transition("crossfade", duration_ms=500, fade_out=False)
+    assert res3["accepted"] is False
+    assert "ObsUnavailable" in res3["error"]
+    assert streamer.snapshot()["last_error"] == res3["error"]
+
+
+def test_sync_from_snapshot_unmutes_general_audio(tmp_path, monkeypatch):
+    root = _make_bundle(tmp_path, [{"clip_id": "c1", "media": "clips/c1.mp4"}])
+    (root / "clips" / "c1.mp4").write_bytes(b"mp4")
+    fake = FakeObs(streaming=True)
+    _install_fake(monkeypatch, fake)
+    streamer.set_obs_pipe_enabled(True)
+
+    # 避免 _sync_obs_channels_from_snapshot 真实轮询阻塞
+    monkeypatch.setattr(
+        streamer,
+        "_sync_obs_channels_from_snapshot",
+        lambda snap, b_dir, req_id: ({"accepted": True, "clip_id": "c1"}, ["媒体-A"]),
+    )
+
+    snap = SimpleNamespace(
+        video=SimpleNamespace(clip_id="c1", bundle_version="v-test", cursor_ms=0, duration_ms=1000),
+        audio=None,
+    )
+    res = streamer.sync_from_snapshot(snap, tmp_path, request_id="recover-1")
+    assert res["accepted"] is True
+    assert ("SetCurrentProgramScene", {"sceneName": obs_client.SCENE_AI_LIVE}) in fake.calls
+    assert (
+        "SetInputMute",
+        {"inputName": streamer.GENERAL_AUDIO_SOURCE, "inputMuted": False},
+    ) in fake.calls
+
+
+def test_sync_from_snapshot_fails_if_general_unmute_rejected(tmp_path, monkeypatch):
+    fake = FakeObs(streaming=True)
+    _install_fake(monkeypatch, fake)
+    streamer.set_obs_pipe_enabled(True)
+
+    sync_called = []
+    monkeypatch.setattr(
+        streamer,
+        "_sync_obs_channels_from_snapshot",
+        lambda *_a, **_kw: sync_called.append(True) or ({"accepted": True}, []),
+    )
+    monkeypatch.setattr(
+        streamer,
+        "_get_director",
+        lambda: SimpleNamespace(
+            mute_audio_source=lambda src, muted: obs_client.ObsReceipt(False, f"cannot unmute {src}")
+        ),
+    )
+
+    snap = SimpleNamespace(video=SimpleNamespace(clip_id="c1"), audio=None)
+    res = streamer.sync_from_snapshot(snap, tmp_path, request_id="recover-2")
+    assert res == {"accepted": False, "error": f"cannot unmute {streamer.GENERAL_AUDIO_SOURCE}"}
+    assert sync_called == []
+

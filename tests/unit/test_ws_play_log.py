@@ -34,4 +34,6 @@ def test_ws_receives_play_after_event(b_client) -> None:
         assert body["code"] == 0
         assert body["data"]["decision"]["played"] > 0  # real selection; no OBS receipt involved
         msg = json.loads(ws.receive_text())
-        assert msg["kind"] == "play" and msg["data"]["clip_id"]
+        while msg["kind"] == "status":
+            msg = json.loads(ws.receive_text())
+        assert msg["kind"] == "video_play" and msg["data"]["clip_id"]

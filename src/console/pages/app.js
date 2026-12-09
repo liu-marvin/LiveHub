@@ -783,11 +783,11 @@
     setState(stateEl, "load", "推流启动中…");
     try {
       clearError();
-      var clip = (document.getElementById("stream-clip") || {}).value || "";
-      var body = { request_id: intent("stream_play") };
-      if (clip.trim()) body.clip_id = clip.trim();
-      var out = await api("/api/stream/play", { method: "POST", body: body });
-      setState(stateEl, "ok", "已下发播放");
+      // 纯管道：start 只开关 OBS 推流，选片由调度器决定。
+      var out = await api("/api/stream/start", {
+        method: "POST", body: { request_id: intent("stream_play") }
+      });
+      setState(stateEl, "ok", "推流已启动，调度器接管选片");
       document.getElementById("stream-result").textContent = JSON.stringify(out.data, null, 2);
       loadMode();
     } catch (err) {
@@ -822,10 +822,10 @@
     setState(stateEl, "load", "强制同步 OBS → " + clipId + "…");
     try {
       clearError();
-      var out = await api("/api/stream/play", {
-        method: "POST", body: { clip_id: clipId, request_id: intent("stream_sync") }
+      var out = await api("/api/stream/force_next", {
+        method: "POST", body: { clip_id: clipId, reason: "manual_override", request_id: intent("stream_sync") }
       });
-      setState(stateEl, "ok", "已强制同步 OBS → " + clipId);
+      setState(stateEl, "ok", "已下发强制切片的 action → " + clipId);
       document.getElementById("stream-result").textContent = JSON.stringify(out.data, null, 2);
       loadMode();
     } catch (err) {

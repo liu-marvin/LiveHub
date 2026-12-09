@@ -177,6 +177,8 @@ def test_b_import_event_and_unconfigured_stream(isolated_policy):
     ("/api/generate", {}, "A"),
     ("/api/mode", {}, "B"),
     ("/api/stream/status", {}, "B"),
+    ("/api/stream/start", {}, "B"),
+    ("/api/stream/force_next", {}, "B"),
     ("/api/stream/play", {}, "B"),
     ("/api/stream/stop", {}, "B"),
 ])

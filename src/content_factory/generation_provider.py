@@ -26,19 +26,18 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import asdict, dataclass, field
-from typing import Any, AsyncGenerator, Protocol, TypedDict, runtime_checkable
+from typing import Any, AsyncGenerator, Literal, Protocol, TypedDict, runtime_checkable
 
 import httpx
 
 from shared_core.policy_config import get as policy_get
-from shared_core.provider_ports import ProviderUnavailable, Script
-
+from shared_core.provider_ports import Script
 
 # ===== SSE 进度事件类型（Python + TypeScript 共享）=====
 # 这些类型与 web/src/types.ts 中的 SSEEvent 类型保持一致
 
 class SSEProgressEvent(TypedDict):
-    type: "progress"
+    type: Literal["progress"]
     current: int
     total: int
     scene: str
@@ -47,20 +46,20 @@ class SSEProgressEvent(TypedDict):
 
 
 class SSEScriptDoneEvent(TypedDict):
-    type: "script_done"
+    type: Literal["script_done"]
     index: int
     clip_id: str
     scene: str
 
 
 class SSEDoneEvent(TypedDict):
-    type: "done"
+    type: Literal["done"]
     batch_id: str
     job_ids: list[str]
 
 
 class SSEErrorEvent(TypedDict):
-    type: "error"
+    type: Literal["error"]
     message: str
 
 
@@ -207,58 +206,6 @@ def _make_script(req: GenerationRequest, idx: int, text: str, out_dir: str,
         "theme": req.theme, "prompt": req.prompt,
         "product_name": req.product_id,
     }
-
-
-def _make_script_from_info(req: GenerationRequest, info: dict[str, str], out_dir: str, idx: int = 0) -> Script:
-    """从 script_done/done 事件中的信息重建 Script 对象。
-
-    info 应包含: clip_id, text, scene
-    """
-    refs = _asset_refs(req)
-    scene = info.get("scene", "")
-    text = info.get("text", "")
-    clip_id = info.get("clip_id", f"gen-{idx:08d}")
-    topic = req.topic or req.theme
-    slot_values: dict[str, str] = {
-        "theme": req.theme, "prompt": req.prompt,
-        "product_name": req.product_id,
-    }
-    slot_values.update({f"scene_{k}": v for k, v in req.scene_params.items()})
-    if scene:
-        slot_values["scene"] = scene
-        slot_values["scene_label"] = SCENE_LABELS.get(scene, scene)
-        topic = f"{SCENE_LABELS.get(scene, scene)}·{topic}"
-        if req.idempotency_salt:
-            clip_id = f"gen-{req.idempotency_salt}-{scene}-{clip_id.split('-')[-1]}"
-        else:
-            clip_id = f"gen-{scene}-{clip_id.split('-')[-1]}"
-    elif req.idempotency_salt:
-        clip_id = f"gen-{req.idempotency_salt}-{clip_id.split('-')[-1]}"
-    return Script(
-        clip_id=clip_id,
-        text=text,
-        template_id="generation",
-        tone=req.tone,
-        expression="model",
-        intent=req.intent if req.intent in _VALID_INTENTS else "feature",
-        role=req.role if req.role in _VALID_ROLES else "core",
-        topic=topic,
-        product_id=_vetted_product_id(req.product_id),
-        product_numbers=(),
-        slot_values=slot_values,
-        variant_id="v_model",
-        ref_versions={"generation_provider": GEN_PROVIDER_VERSION},
-        out_dir=out_dir,
-        asset_refs=refs,
-        generation_mode="model_generation",
-        clip_category=req.clip_category,
-        action=req.action,
-        trigger_phrases=req.trigger_phrases,
-        has_variable_info=req.has_variable_info,
-        interruptible=req.interruptible,
-        in_pose=req.in_pose,
-        out_pose=req.out_pose,
-    )
     # 场景专属参数以 scene_ 前缀写入槽位，避免与保留键冲突。
     slot_values.update({f"scene_{k}": v for k, v in req.scene_params.items()})
     clip_id = f"gen-{idx:08d}"
@@ -306,6 +253,58 @@ def _make_script_from_info(req: GenerationRequest, info: dict[str, str], out_dir
         clip_category=req.clip_category,
         action=req.action,
         trigger_phrases=tuple(req.trigger_phrases),
+        has_variable_info=req.has_variable_info,
+        interruptible=req.interruptible,
+        in_pose=req.in_pose,
+        out_pose=req.out_pose,
+    )
+
+
+def _make_script_from_info(req: GenerationRequest, info: dict[str, str], out_dir: str, idx: int = 0) -> Script:
+    """从 script_done/done 事件中的信息重建 Script 对象。
+
+    info 应包含: clip_id, text, scene
+    """
+    refs = _asset_refs(req)
+    scene = info.get("scene", "")
+    text = info.get("text", "")
+    clip_id = info.get("clip_id", f"gen-{idx:08d}")
+    topic = req.topic or req.theme
+    slot_values: dict[str, str] = {
+        "theme": req.theme, "prompt": req.prompt,
+        "product_name": req.product_id,
+    }
+    slot_values.update({f"scene_{k}": v for k, v in req.scene_params.items()})
+    if scene:
+        slot_values["scene"] = scene
+        slot_values["scene_label"] = SCENE_LABELS.get(scene, scene)
+        topic = f"{SCENE_LABELS.get(scene, scene)}·{topic}"
+        if req.idempotency_salt:
+            clip_id = f"gen-{req.idempotency_salt}-{scene}-{clip_id.split('-')[-1]}"
+        else:
+            clip_id = f"gen-{scene}-{clip_id.split('-')[-1]}"
+    elif req.idempotency_salt:
+        clip_id = f"gen-{req.idempotency_salt}-{clip_id.split('-')[-1]}"
+    return Script(
+        clip_id=clip_id,
+        text=text,
+        template_id="generation",
+        tone=req.tone,
+        expression="model",
+        intent=req.intent if req.intent in _VALID_INTENTS else "feature",
+        role=req.role if req.role in _VALID_ROLES else "core",
+        topic=topic,
+        product_id=_vetted_product_id(req.product_id),
+        product_numbers=(),
+        slot_values=slot_values,
+        variant_id="v_model",
+        ref_versions={"generation_provider": GEN_PROVIDER_VERSION},
+        out_dir=out_dir,
+        asset_refs=refs,
+        generation_mode="model_generation",
+        clip_category=req.clip_category,
+        action=req.action,
+        trigger_phrases=req.trigger_phrases,
         has_variable_info=req.has_variable_info,
         interruptible=req.interruptible,
         in_pose=req.in_pose,
@@ -474,7 +473,10 @@ class LocalGeneration:
             "type": "done",
             "batch_id": f"gen-{len(scripts):08d}",
             "job_ids": [s.clip_id for s in scripts],
-            "scripts": [{"clip_id": s.clip_id, "text": s.text, "scene": s.slot_values.get("scene", "")} for s in scripts],
+            "scripts": [
+                {"clip_id": s.clip_id, "text": s.text, "scene": s.slot_values.get("scene", "")}
+                for s in scripts
+            ],
         }
 
 
@@ -636,7 +638,10 @@ class OpenAIGeneration:
             "type": "done",
             "batch_id": f"gen-{len(scripts):08d}",
             "job_ids": [s.clip_id for s in scripts],
-            "scripts": [{"clip_id": s.clip_id, "text": s.text, "scene": s.slot_values.get("scene", "")} for s in scripts],
+            "scripts": [
+                {"clip_id": s.clip_id, "text": s.text, "scene": s.slot_values.get("scene", "")}
+                for s in scripts
+            ],
         }
 
 
@@ -926,7 +931,10 @@ class DanceGenerationProvider:
             "type": "done",
             "batch_id": f"gen-{len(scripts):08d}",
             "job_ids": [s.clip_id for s in scripts],
-            "scripts": [{"clip_id": s.clip_id, "text": s.text, "scene": s.slot_values.get("scene", "")} for s in scripts],
+            "scripts": [
+                {"clip_id": s.clip_id, "text": s.text, "scene": s.slot_values.get("scene", "")}
+                for s in scripts
+            ],
         }
 
     async def _call_taomi_choreograph_async(

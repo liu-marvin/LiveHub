@@ -329,6 +329,8 @@ def test_us9_web_entry_drives_mode_and_stream_status(
     assert resolve_route("/api/generate", {}).target == "A"
     assert resolve_route("/api/mode", {}).target == "B"
     assert resolve_route("/api/stream/play", {}).target == "B"
+    assert resolve_route("/api/stream/start", {}).target == "B"
+    assert resolve_route("/api/stream/force_next", {}).target == "B"
     assert resolve_route("/api/preview/us1-clip", {}).target == "local"
 
     from broadcast_director import obs_client

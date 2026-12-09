@@ -89,9 +89,12 @@ G4_READONLY_KINDS = frozenset({"read_only", "fs_pointer"})
 IDENTITY_COLUMNS = ("actor", "actor_role", "actor_source", "occurred_at")
 
 # G7: directories never checked (tooling / VCS / caches).
+# "login-profile" is a Chromium runtime profile inside the vendor/dyhub
+# submodule; its generated subdirs ("Code Cache", "Safe Browsing", ...) are
+# runtime data, not project source dirs, so they are not G7 violations.
 G7_SKIP_DIR_NAMES = frozenset({
     "__pycache__", ".venv", ".git", ".pytest_cache", ".ruff_cache", ".mypy_cache",
-    "node_modules", ".github",
+    "node_modules", ".github", "login-profile",
 })
 G7_ASCII_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*$")
 G7_SOURCE_EXTS = (".py", ".sql", ".yaml", ".yml", ".json", ".txt", ".sh", ".md", ".toml", ".cfg")

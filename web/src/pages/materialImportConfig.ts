@@ -28,6 +28,9 @@ export interface FileTypeGroup {
 /** Clip 结构类型（Bundle 结构角色：开场/正片/退场/音乐） */
 export type ClipStructType = 'opening' | 'main' | 'ending' | 'music';
 
+/** Clip 阶段（用于调度匹配的切片环节） */
+export type ClipPhase = 'opening' | 'demonstration' | 'interaction' | 'transition' | 'rhythm' | 'outro' | 'fallback';
+
 /** Main 子类型：专用素材 / 通用互动素材 */
 export type MainSubType = 'special' | 'general';
 
@@ -62,6 +65,17 @@ export const CLIP_STRUCT_TYPE_LABELS: Record<ClipStructType, string> = {
   main: '正片视频（静音，参与调度）',
   ending: '退场视频（静音，不参与调度）',
   music: '背景音乐（有声，一次性，不循环）',
+};
+
+/** Clip 阶段的显示标签映射 */
+export const CLIP_PHASE_LABELS: Record<ClipPhase, string> = {
+  opening: '开场',
+  demonstration: '才艺展示',
+  interaction: '互动/自然动作',
+  transition: '转场/过渡',
+  rhythm: '节奏控制',
+  outro: '退场',
+  fallback: '备用/异常',
 };
 
 /** Main 子类型的显示标签映射 */
@@ -104,6 +118,8 @@ export interface SceneImportConfig {
   bundle_groups?: BundleGroupInfo[];
   /** 仅对视频文件显示元数据配置（才艺场景：音频为伴奏，不需单独配置） */
   videoOnlyMetadata?: boolean;
+  /** Bundle 级字段（用于配置 manifest 中的 bundle 级字段，如 keywords、冷场景阈值等） */
+  bundleFields?: MetadataFieldDef[];
 }
 
 /** 复用 ConsoleA 的分类标签 */
@@ -249,9 +265,26 @@ function buildConfig(key: SceneKey, label: string, description: string, override
     },
   ];
 
-  // 才艺场景特有：clip_struct_type (结构类型) 和 main_sub_type
+  // 才艺场景特有：clip_phase (切片阶段) + clip_struct_type (素材结构类型) + cold_scene_trigger_ms (冷场景触发阈值)
   const talentFields: MetadataFieldDef[] = key === 'talent'
     ? [
+        {
+          key: 'clip_phase',
+          label: '切片环节（必填）',
+          type: 'select',
+          required: true,
+          options: [
+            { value: 'opening', label: '开场' },
+            { value: 'demonstration', label: '才艺展示' },
+            { value: 'interaction', label: '互动/自然动作' },
+            { value: 'transition', label: '转场/过渡' },
+            { value: 'rhythm', label: '节奏控制' },
+            { value: 'outro', label: '退场' },
+            { value: 'fallback', label: '备用/异常' },
+          ],
+          placeholder: '请选择切片环节',
+          hint: '用于调度引擎匹配的切片环节分类',
+        },
         {
           key: 'clip_struct_type',
           label: '素材结构类型（必填）',
@@ -267,17 +300,12 @@ function buildConfig(key: SceneKey, label: string, description: string, override
           hint: '定义素材在 Bundle 中的结构角色：开场/正片/退场为视频静音；音乐为音频有声',
         },
         {
-          key: 'main_sub_type',
-          label: '正片子类型',
-          type: 'select',
-          required: false,
-          options: [
-            { value: 'special', label: '专用素材（舞蹈、乐器等，必填）' },
-            { value: 'general', label: '通用互动（鞠躬、合十、比心等，可选）' },
-          ],
-          placeholder: '仅 clip_struct_type=main 时必填',
-          hint: 'main.special 为必填，main.general 为可选',
-          showWhen: (formData) => formData?.clip_struct_type === 'main',
+          key: 'cold_scene_trigger_ms',
+          label: '冷场景触发阈值（毫秒）',
+          type: 'number',
+          required: true,
+          placeholder: '5000',
+          hint: '音乐剩余时长小于等于此值时触发冷场景切换，默认 5000ms (5秒)',
         },
       ]
     : [];
@@ -398,15 +426,45 @@ export const SCENE_IMPORT_CONFIGS: Record<SceneKey, SceneImportConfig> = {
       { type: 'audio', label: '音乐/伴奏', accept: 'audio/mpeg,audio/mp3,audio/wav,audio/ogg,audio/aac', maxCount: 20 },
     ],
     maxTotalFiles: 20,
+    // 才艺场景仅保留：clip_phase、clip_struct_type（作为 per-file 元数据）
     metadataFields: buildConfig('talent', '', '').metadataFields
-      .filter((f) => !['action', 'intent', 'role', 'interruptible'].includes(f.key)) // 才艺场景仅保留切片环节、触发关键词、clipType、mainSubType
-      .map((f) =>
-        f.key === 'triggerPhrases' ? { ...f, required: false, hint: '换行或逗号分隔，最多 50 条；可选填' } : f
-      ),
+      .filter((f) => ['clip_phase', 'clip_struct_type'].includes(f.key))
+      .map((f) => {
+        if (f.key === 'clip_phase') return { ...f, required: true };
+        if (f.key === 'clip_struct_type') return { ...f, required: true };
+        return f;
+      }),
     // 标记：才艺场景仅对视频文件显示元数据配置
     videoOnlyMetadata: true,
     // 才艺场景不支持批量应用，每个视频单独配置
     supportsBatchApply: false,
+    // Bundle 级字段（在 MetadataForm 之外单独渲染，与 keywords 同级）
+    bundleFields: [
+      {
+        key: 'bundle_group_name',
+        label: '节目/曲目名称（用于分组与切片命名）',
+        type: 'text',
+        required: true,
+        placeholder: '例如: 怎么说我不爱你DJ版（默认自动取自上传的音频文件名）',
+        hint: '用于生成独立 Bundle 分组与切片前缀，避免覆盖已有曲目',
+      },
+      {
+        key: 'bundle_keywords',
+        label: 'Bundle 关键词（逗号分隔，用于冷场景触发）',
+        type: 'text',
+        required: true,
+        placeholder: '例如: 欢迎,开场,互动,才艺,退场',
+        hint: '输入逗号分隔的关键词，用于生成 manifest 中的 keywords 字段',
+      },
+      {
+        key: 'cold_scene_trigger_ms',
+        label: '冷场景触发阈值（毫秒）',
+        type: 'number',
+        required: true,
+        placeholder: '5000',
+        hint: '音乐剩余时长小于等于此值时触发冷场景切换，默认 5000ms (5秒)',
+      },
+    ],
   }),
   chitchat: buildConfig('chitchat', '闲聊互动', '陪聊、情绪回应、开场白切片；轻量级、高频复用', {
     fileTypes: [{ type: 'video', label: '视频文件', accept: 'video/mp4,video/webm,video/quicktime', maxCount: 20 }],

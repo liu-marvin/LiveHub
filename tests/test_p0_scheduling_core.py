@@ -7,29 +7,32 @@
 - P0.4: 场景切换集成 - /api/scene/switch 自动进入默认 bundle
 """
 
-import pytest
-from unittest.mock import Mock, patch, MagicMock, AsyncMock
-from pathlib import Path
 import json
+from pathlib import Path
+from unittest.mock import Mock
 
-from src.broadcast_director.selector import (
-    pick_composed_with_reason, load_indexes
-)
-from src.broadcast_director.bundle_state_machine import (
-    BundleStateMachine, SceneController, BundlePhase, BundleContext
-)
-from src.broadcast_director.streamer import (
-    switch_clip, watch_media, _RUNTIME, _get_director, duck_music, restore_music,
-    _get_clip_audio_config
-)
-from src.broadcast_director.obs_client import ObsDirector
+import pytest
+
 from src.broadcast_director.api import (
     _build_bundle_indexes as api_build_bundle_indexes,
+)
+from src.broadcast_director.api import (
     _scan_general_bundles,
 )
-from src.broadcast_director.bundle_importer import import_materials, switch_scene_pointer
-from src.broadcast_director.scheduler import switch, prepare, Prepared
-
+from src.broadcast_director.bundle_importer import switch_scene_pointer
+from src.broadcast_director.bundle_state_machine import BundlePhase, BundleStateMachine, SceneController
+from src.broadcast_director.obs_client import BGM_AUDIO_SOURCE, ObsDirector
+from src.broadcast_director.selector import pick_composed_with_reason
+from src.broadcast_director.streamer import (
+    _RUNTIME,
+    _get_clip_audio_config,
+    duck_music,
+    restore_music,
+    set_obs_pipe_enabled,
+)
+from src.broadcast_director.streamer import (
+    reset_runtime as streamer_reset_runtime,
+)
 
 # =====================================================================
 # Test Fixtures
@@ -49,6 +52,9 @@ def mock_director():
         "requestStatus": {"result": 100},
         "responseData": {"mediaState": "OBS_MEDIA_STATE_PLAYING", "mediaCursor": 100}
     })
+    director.set_audio_volume = Mock(return_value=Mock(accepted=True, detail="ok"))
+    director.load_and_play_audio = Mock(return_value=Mock(accepted=True, detail="ok"))
+    director.load_video_and_seek = Mock(return_value=Mock(accepted=True, detail="ok"))
     director._set_volume_with_retry = Mock(return_value=True)
     director.set_slot_visible = Mock(return_value=Mock(accepted=True, detail="ok"))
     director.ensure_on_air_visible = Mock(return_value=Mock(accepted=True, detail="ok"))
@@ -94,15 +100,27 @@ def sample_manifest_with_all_types():
             {"clip_id": "test-opening-001", "clip_type": "opening", "media": "clips/test-opening-001.mp4",
              "semantic": {"intent": "greeting", "role": "ack", "topic": "opening"}},
             # main.special - 视频，静音，参与调度
-            {"clip_id": "test-dance-001", "clip_type": "main", "main_sub_type": "special", "media": "clips/test-dance-001.mp4",
-             "semantic": {"intent": "feature", "role": "core", "topic": "dance"}},
-            {"clip_id": "test-dance-002", "clip_type": "main", "main_sub_type": "special", "media": "clips/test-dance-002.mp4",
-             "semantic": {"intent": "feature", "role": "core", "topic": "dance"}},
+            {
+                "clip_id": "test-dance-001", "clip_type": "main", "main_sub_type": "special",
+                "media": "clips/test-dance-001.mp4",
+                "semantic": {"intent": "feature", "role": "core", "topic": "dance"},
+            },
+            {
+                "clip_id": "test-dance-002", "clip_type": "main", "main_sub_type": "special",
+                "media": "clips/test-dance-002.mp4",
+                "semantic": {"intent": "feature", "role": "core", "topic": "dance"},
+            },
             # main.general - 视频，静音，参与调度
-            {"clip_id": "test-bow-001", "clip_type": "main", "main_sub_type": "general", "media": "clips/test-bow-001.mp4",
-             "semantic": {"intent": "gift_thanks", "role": "ack", "topic": "general"}},
-            {"clip_id": "test-heart-001", "clip_type": "main", "main_sub_type": "general", "media": "clips/test-heart-001.mp4",
-             "semantic": {"intent": "gift_thanks", "role": "ack", "topic": "general"}},
+            {
+                "clip_id": "test-bow-001", "clip_type": "main", "main_sub_type": "general",
+                "media": "clips/test-bow-001.mp4",
+                "semantic": {"intent": "gift_thanks", "role": "ack", "topic": "general"},
+            },
+            {
+                "clip_id": "test-heart-001", "clip_type": "main", "main_sub_type": "general",
+                "media": "clips/test-heart-001.mp4",
+                "semantic": {"intent": "gift_thanks", "role": "ack", "topic": "general"},
+            },
             # ending - 视频，静音
             {"clip_id": "test-ending-001", "clip_type": "ending", "media": "clips/test-ending-001.mp4",
              "semantic": {"intent": "thanks", "role": "tail", "topic": "ending"}},
@@ -110,8 +128,13 @@ def sample_manifest_with_all_types():
             {"clip_id": "test-music-001", "clip_type": "music", "media": "clips/test-music-001.mp3",
              "semantic": {"intent": "bgm", "role": "single", "topic": "music"}},
             # general_audio - 音频，全局预置
-            {"clip_id": "general-user_enter_welcome-001", "clip_type": "general_audio", "global": True, "media": "clips/general-user_enter_welcome-001.mp3",
-             "semantic": {"intent": "user_enter", "role": "single", "topic": "general_audio"}},
+            {
+                "clip_id": "general-user_enter_welcome-001",
+                "clip_type": "general_audio",
+                "global": True,
+                "media": "clips/general-user_enter_welcome-001.mp3",
+                "semantic": {"intent": "user_enter", "role": "single", "topic": "general_audio"},
+            },
         ]
     }
 
@@ -207,7 +230,11 @@ class TestSelectorFilterMainOnly:
         assert len(picks) > 0
         # 应该选中 dance clips (main.special)
         for clip_id in picks:
-            assert clip_id.startswith("test-dance-") or clip_id.startswith("test-bow-") or clip_id.startswith("test-heart-")
+            assert (
+                clip_id.startswith("test-dance-")
+                or clip_id.startswith("test-bow-")
+                or clip_id.startswith("test-heart-")
+            )
 
     def test_pick_composed_gift_thanks_picks_main_general(self, sample_manifest_with_all_types):
         """gift_thanks intent 应优先选中 main.general clips（ack role）"""
@@ -306,7 +333,7 @@ class TestBundleStateMachine:
         machine.enter()
 
         # 处理 feature 事件
-        clip_id = machine.handle_event("feature")
+        machine.handle_event("feature")
         # handle_event 返回选中的 clip_id（由上层 decide 处理实际播放）
         # 这里验证机器状态正确
         assert machine.get_current_phase() == BundlePhase.MAIN
@@ -408,35 +435,43 @@ class TestStreamerSwitchBundle:
     """推流层 bundle 切换与音乐单次播放测试"""
 
     def test_duck_music_lowers_volume(self, mock_director):
-        """duck_music 将音乐音量降低到 -60dB"""
+        """duck_music 将 BGM_AUDIO_SOURCE 音量降低到 -12.0 dB"""
         import src.broadcast_director.streamer as streamer_mod
+
+        streamer_reset_runtime()
+        set_obs_pipe_enabled(True)
         original_director = streamer_mod._DIRECTOR
         streamer_mod._DIRECTOR = mock_director
 
         try:
             result = duck_music(120)
             assert result is True
-            # 验证 _duck_audio 被调用，目标音量 -60dB
-            mock_director._set_volume_with_retry.assert_called()
+            mock_director.set_audio_volume.assert_called_with(BGM_AUDIO_SOURCE, -12.0, fade_ms=120)
         finally:
             streamer_mod._DIRECTOR = original_director
+            streamer_reset_runtime()
 
     def test_restore_music_raises_volume(self, mock_director):
-        """restore_music 将音乐音量恢复到 0dB"""
+        """restore_music 将 BGM_AUDIO_SOURCE 音量恢复到 0.0 dB"""
         import src.broadcast_director.streamer as streamer_mod
+
+        streamer_reset_runtime()
+        set_obs_pipe_enabled(True)
         original_director = streamer_mod._DIRECTOR
         streamer_mod._DIRECTOR = mock_director
 
         try:
             result = restore_music(120)
             assert result is True
-            mock_director._set_volume_with_retry.assert_called()
+            mock_director.set_audio_volume.assert_called_with(BGM_AUDIO_SOURCE, 0.0, fade_ms=120)
         finally:
             streamer_mod._DIRECTOR = original_director
+            streamer_reset_runtime()
 
-    def test_get_clip_audio_config_opening_main_ending_muted(self, mock_director, sample_manifest_with_all_types, tmp_path):
+    def test_get_clip_audio_config_opening_main_ending_muted(
+        self, mock_director, sample_manifest_with_all_types, tmp_path
+    ):
         """opening/main/ending 视频类型应静音播放"""
-        import src.broadcast_director.streamer as streamer_mod
         bundle_dir = tmp_path / "v-test-bundle-20261206"
         bundle_dir.mkdir(parents=True)
         (bundle_dir / "manifest.json").write_text(json.dumps(sample_manifest_with_all_types), encoding="utf-8")
@@ -461,7 +496,6 @@ class TestStreamerSwitchBundle:
 
     def test_get_clip_audio_config_music_unmuted(self, mock_director, sample_manifest_with_all_types, tmp_path):
         """music 音频类型应有声播放"""
-        import src.broadcast_director.streamer as streamer_mod
         bundle_dir = tmp_path / "v-test-bundle-20261206"
         bundle_dir.mkdir(parents=True)
         (bundle_dir / "manifest.json").write_text(json.dumps(sample_manifest_with_all_types), encoding="utf-8")
@@ -485,7 +519,7 @@ class TestSceneSwitchIntegration:
     def test_build_bundle_indexes_separates_by_version(self, sample_manifest_with_all_types, tmp_path):
         """_build_bundle_indexes 为每个 bundle_version 单独构建索引"""
         # 创建两个 bundle 目录
-        for i, version in enumerate(["v-bundle-a-001", "v-bundle-b-002"]):
+        for _i, version in enumerate(["v-bundle-a-001", "v-bundle-b-002"]):
             bundle_dir = tmp_path / version
             bundle_dir.mkdir(parents=True)
             manifest = {**sample_manifest_with_all_types, "bundle_version": version}
@@ -496,9 +530,9 @@ class TestSceneSwitchIntegration:
         assert "v-bundle-a-001" in indexes
         assert "v-bundle-b-002" in indexes
         # 索引应该是独立的，不合并 cross-bundle clips
-        for version, idx in indexes.items():
+        for _version, idx in indexes.items():
             # 验证每个索引只包含该 bundle 的 clips
-            for intent, clip_ids in (idx.get("by_intent") or {}).items():
+            for _intent, clip_ids in (idx.get("by_intent") or {}).items():
                 for cid in clip_ids:
                     assert cid.startswith("test-") or cid.startswith("general-")
 
@@ -559,63 +593,67 @@ class TestFullBundleLifecycle:
     ):
         """完整流程：进入 bundle → 事件处理 → 音乐结束触发冷场 → 切换到下一 bundle"""
         import src.broadcast_director.streamer as streamer_mod
-        original_director = streamer_mod._DIRECTOR
         streamer_mod._DIRECTOR = mock_director
 
-        try:
-            # 创建两个 bundle
-            for version in ["v-bundle-a-001", "v-bundle-b-002"]:
-                bundle_dir = tmp_path / version
-                bundle_dir.mkdir(parents=True)
-                manifest = {**sample_manifest_with_all_types, "bundle_version": version}
-                (bundle_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        from src.broadcast_director import scene_registry
 
-            # 1. 场景切换到 bundle A
-            result = switch_scene_pointer(tmp_path, "v-bundle-a-001")
-            assert result["bundle_version"] == "v-bundle-a-001"
+        # 创建两个 bundle；B 绑定事件关键词
+        for version, keywords in (
+            ("v-bundle-a-001", []),
+            ("v-bundle-b-002", ["促销"]),
+        ):
+            bundle_dir = tmp_path / version
+            bundle_dir.mkdir(parents=True)
+            manifest = {
+                **sample_manifest_with_all_types,
+                "bundle_version": version,
+                "keywords": keywords,
+            }
+            (bundle_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
-            # 2. 初始化 SceneController
-            active_getter = Mock(return_value=result)
-            on_play_clip = Mock()
-            on_music_end = Mock()
-            on_scene_switch = Mock()
+        result = switch_scene_pointer(tmp_path, "v-bundle-a-001")
+        assert result["bundle_version"] == "v-bundle-a-001"
 
-            from src.broadcast_director.bundle_state_machine import SceneController
-            bundle_groups = [
+        catalog = scene_registry.load_catalog(str(Path(__file__).resolve().parents[1] / "config"))
+        scene_config = catalog.get(catalog.default_scene)
+        assert scene_config.configured is True
+
+        actions: list = []
+        controller = None
+
+        def on_action(action) -> None:
+            actions.append(action)
+            if action.type == "switch_bundle" and controller is not None:
+                controller.switch_to_bundle(action.target_bundle, skip_ending=True)
+
+        controller = SceneController(
+            scene_key=scene_config.key,
+            bundles_dir=tmp_path,
+            bundle_groups=[
                 {"name": "节目A", "bundle_version": "v-bundle-a-001"},
                 {"name": "节目B", "bundle_version": "v-bundle-b-002"},
-            ]
-            controller = SceneController(
-                scene_key="test",
-                bundles_dir=tmp_path,
-                bundle_groups=bundle_groups,
-                active_getter=active_getter,
-                on_play_clip=on_play_clip,
-                on_music_end=on_music_end,
-                on_scene_switch=on_scene_switch,
-            )
+            ],
+            active_getter=Mock(return_value=result),
+            on_action=on_action,
+            scene_config=scene_config,
+        )
 
-            # 3. 进入初始 bundle
-            current = controller.enter_initial_bundle()
-            assert current == "v-bundle-a-001"
-            assert controller.get_current_bundle_version() == "v-bundle-a-001"
+        current = controller.enter_initial_bundle()
+        assert current == "v-bundle-a-001"
+        assert controller.get_current_bundle_version() == "v-bundle-a-001"
+        # 从 OPENING 推进到 MAIN_LOOP
+        controller.on_clip_finished("test-opening-001", "opening")
 
-            # 4. 处理事件 - 应该从当前 bundle 选片
-            clip_id = controller.handle_event("feature")
-            # 事件处理返回选中的 clip_id（实际播放由上层 decide）
+        actions.clear()
+        controller.handle_user_event({"text": "促销"}, controller.get_all_machines())
+        assert any(action.type == "queue_ending" for action in actions)
+        controller.on_clip_finished("test-ending-001", "ending")
+        assert any(action.type == "switch_bundle" for action in actions)
+        assert controller.get_current_bundle_version() == "v-bundle-b-002"
 
-            # 5. 模拟音乐结束
-            machine = controller.get_current_machine()
-            machine.on_clip_ended("test-music-001")  # music clip 结束
-            on_music_end.assert_called()
-
-            # 6. 冷场切换到下一 bundle
-            # 这里验证 SceneController 可以切换
-            switch_result = controller.switch_to_bundle("v-bundle-b-002")
-            assert switch_result is True
-
-        finally:
-            streamer_mod._DIRECTOR = original_director
+        machine = controller.get_current_machine()
+        assert machine is not None
+        assert machine.on_music_ended() is True
 
 
 if __name__ == "__main__":

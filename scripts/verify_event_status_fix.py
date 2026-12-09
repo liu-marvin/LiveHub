@@ -10,17 +10,14 @@
 """
 
 import sys
-import sqlite3
-import tempfile
 from pathlib import Path
 
 # 添加项目路径
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from broadcast_director.api import create_app
-from broadcast_director.state import BState
-from broadcast_director.compliance_gate import ComplianceGate
 import infra.db as db
+from broadcast_director.compliance_gate import ComplianceGate
+from broadcast_director.state import BState
 from shared_core.policy_config import load_policy
 
 
@@ -267,7 +264,7 @@ def main():
     passed = sum(results)
     total = len(results)
 
-    for i, (test, result) in enumerate(zip(tests, results)):
+    for i, (test, result) in enumerate(zip(tests, results, strict=True)):
         status = "✓ 通过" if result else "✗ 失败"
         print(f"  {i+1}. {test.__name__}: {status}")
 

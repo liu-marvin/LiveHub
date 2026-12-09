@@ -1,8 +1,8 @@
 """DanceGenerationProvider 单元测试"""
 from __future__ import annotations
 
-import json
 import dataclasses
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest

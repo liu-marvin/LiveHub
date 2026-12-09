@@ -33,9 +33,7 @@ from shared_core.provider_ports import (
 )
 from shared_core.unified_spec import Spec
 
-from ._ffmpeg import loudnorm_filter
-from ._ffmpeg import loudnorm_two_pass_first
-from ._ffmpeg import loudnorm_two_pass_second
+from ._ffmpeg import loudnorm_filter, loudnorm_two_pass_first, loudnorm_two_pass_second
 
 _REASON = "backend not configured (set the provider's env vars on the GPU host)"
 
@@ -101,8 +99,8 @@ class RealNormalizer:
 
         # 使用双遍 loudnorm 进行精确音频响度标准化（-16 LUFS）
         # 第一遍：分析音频获取 measured 参数
-        import subprocess
         import json
+        import subprocess
 
         first_pass_argv = loudnorm_two_pass_first(src.path)
         try:
@@ -130,7 +128,7 @@ class RealNormalizer:
 
         if measured_json is None:
             # 兜底：单遍 linear 模式
-            print(f"[RealNormalizer] WARNING: Failed to parse loudnorm JSON, fallback to linear")
+            print("[RealNormalizer] WARNING: Failed to parse loudnorm JSON, fallback to linear")
             return self._transcode_single_pass(src, spec, out_dir)
 
         # 第二遍：应用 measured 参数进行精确标准化

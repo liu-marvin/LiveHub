@@ -1,6 +1,6 @@
 {
   "schema_version": "2",
-  "default_scene": "ecommerce",
+  "default_scene": "talent",
   "scenes": [
     {
       "key": "ecommerce",
@@ -8,10 +8,19 @@
       "bundle_groups": [
         {
           "name": "default",
-          "bundle_version": "v-BND05b48-426ae8d4e7cf"
+          "bundle_version": null,
+          "idle_enter": "fade",
+          "transition": {
+            "type": "crossfade",
+            "duration_ms": 450
+          }
         }
       ],
-      "event_library": "scene_events/ecommerce.json"
+      "event_library": "scene_events/ecommerce.json",
+      "cold_scene_strategy": "round_robin",
+      "cold_scene_config": {},
+      "cold_scene_trigger_ms": 30000,
+      "cold_scene_min_interval_ms": 60000
     },
     {
       "key": "talent",
@@ -19,14 +28,32 @@
       "bundle_groups": [
         {
           "name": "牵丝戏",
-          "bundle_version": "v-talent-qiansi_xi-20261206093940"
+          "bundle_version": "v-talent-qiansi_xi-20261206181254",
+          "idle_enter": "fade",
+          "transition": {
+            "type": "crossfade",
+            "duration_ms": 450
+          }
         },
         {
           "name": "琵琶舞",
-          "bundle_version": "v-talentda-aab9cdd5684e"
+          "bundle_version": "v-talentda-aab9cdd5684e",
+          "idle_enter": "slide",
+          "transition": {
+            "type": "camera_switch",
+            "duration_ms": 300
+          }
+        },
+        {
+          "name": "zenmeshuowobuaini",
+          "bundle_version": "v-talent-zenmeshuowobuaini-20261209201419"
         }
       ],
-      "event_library": "scene_events/talent.json"
+      "event_library": "scene_events/talent.json",
+      "cold_scene_strategy": "round_robin",
+      "cold_scene_config": {},
+      "cold_scene_trigger_ms": 30000,
+      "cold_scene_min_interval_ms": 60000
     },
     {
       "key": "chitchat",
@@ -34,10 +61,19 @@
       "bundle_groups": [
         {
           "name": "default",
-          "bundle_version": null
+          "bundle_version": null,
+          "idle_enter": "fade",
+          "transition": {
+            "type": "crossfade",
+            "duration_ms": 450
+          }
         }
       ],
-      "event_library": "scene_events/chitchat.json"
+      "event_library": "scene_events/chitchat.json",
+      "cold_scene_strategy": "round_robin",
+      "cold_scene_config": {},
+      "cold_scene_trigger_ms": 30000,
+      "cold_scene_min_interval_ms": 60000
     },
     {
       "key": "knowledge",
@@ -45,10 +81,19 @@
       "bundle_groups": [
         {
           "name": "default",
-          "bundle_version": null
+          "bundle_version": null,
+          "idle_enter": "fade",
+          "transition": {
+            "type": "crossfade",
+            "duration_ms": 450
+          }
         }
       ],
-      "event_library": "scene_events/knowledge.json"
+      "event_library": "scene_events/knowledge.json",
+      "cold_scene_strategy": "round_robin",
+      "cold_scene_config": {},
+      "cold_scene_trigger_ms": 30000,
+      "cold_scene_min_interval_ms": 60000
     },
     {
       "key": "local",
@@ -56,10 +101,19 @@
       "bundle_groups": [
         {
           "name": "default",
-          "bundle_version": null
+          "bundle_version": null,
+          "idle_enter": "fade",
+          "transition": {
+            "type": "crossfade",
+            "duration_ms": 450
+          }
         }
       ],
-      "event_library": "scene_events/local.json"
+      "event_library": "scene_events/local.json",
+      "cold_scene_strategy": "round_robin",
+      "cold_scene_config": {},
+      "cold_scene_trigger_ms": 30000,
+      "cold_scene_min_interval_ms": 60000
     },
     {
       "key": "matrix",
@@ -67,10 +121,19 @@
       "bundle_groups": [
         {
           "name": "default",
-          "bundle_version": null
+          "bundle_version": null,
+          "idle_enter": "fade",
+          "transition": {
+            "type": "crossfade",
+            "duration_ms": 450
+          }
         }
       ],
-      "event_library": "scene_events/matrix.json"
+      "event_library": "scene_events/matrix.json",
+      "cold_scene_strategy": "round_robin",
+      "cold_scene_config": {},
+      "cold_scene_trigger_ms": 30000,
+      "cold_scene_min_interval_ms": 60000
     }
   ]
 }

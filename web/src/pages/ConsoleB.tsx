@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ApiError, get, post } from '../lib/api';
+import { ApiError, get, patch, post } from '../lib/api';
 import { connectWithRetry } from '../lib/reconnectingSocket';
 import type {
   EventPayload,
@@ -12,9 +12,10 @@ import type {
   SceneInfo,
   SceneSwitchResult,
   StatusB,
+  WsStatusAudio,
 } from '../types';
 import { Card, ErrorText, Stat } from '../components/ui';
-import { outPose, parsePlaybackFrame, isRecord } from './playback';
+import { isRecord, parseWsMessage } from './playback';
 
 const COMMON_CATEGORY_KEYS = new Set([
   'opening', 'interaction', 'transition', 'rhythm', 'fallback',
@@ -65,6 +66,66 @@ interface AuditResultRow {
   action: string;
 }
 
+interface AuditOutcome {
+  status: TimelineStatus;
+  note: string;
+}
+
+const AUDIT_PAGE_LIMIT = 200;
+const MAX_AUDIT_OUTCOME_CACHE = 500;
+
+const AUDIT_ACTION_OUTCOMES: ReadonlyArray<{
+  action: string;
+  prefix: string;
+  outcome: AuditOutcome;
+}> = [
+  { action: 'clip_unmatched', prefix: 'unmatched-dyhub-', outcome: { status: 'unmatched', note: '未命中规则' } },
+  { action: 'clip_throttled', prefix: 'throttled-dyhub-', outcome: { status: 'throttled', note: '切换限流（12 次/分）' } },
+  { action: 'clip_rejected', prefix: 'rejected-dyhub-', outcome: { status: 'unmatched', note: '整包拒绝：索引缺失或池为空' } },
+  { action: 'clip_ignored', prefix: 'ignored-dyhub-', outcome: { status: 'unmatched', note: 'Realism引擎拒绝' } },
+  { action: 'clip_degraded', prefix: 'degraded-dyhub-', outcome: { status: 'unmatched', note: '处理降级：内部错误' } },
+];
+
+const AUDIT_OUTCOME_BY_ACTION: Readonly<Record<string, AuditOutcome>> = Object.fromEntries(
+  AUDIT_ACTION_OUTCOMES.map(({ action, outcome }) => [action, outcome]),
+);
+
+function recordAuditOutcomes(
+  cache: Map<string, AuditOutcome>,
+  rows: ReadonlyArray<AuditResultRow>,
+  descending: boolean,
+): number | null {
+  let maxAuditId: number | null = null;
+  const ordered = descending ? [...rows].reverse() : rows;
+  for (const row of ordered) {
+    if (maxAuditId === null || row.audit_id > maxAuditId) {
+      maxAuditId = row.audit_id;
+    }
+    const outcome = AUDIT_OUTCOME_BY_ACTION[row.action];
+    if (!outcome) continue;
+    const key = `${row.action}:${row.event_id}`;
+    if (cache.has(key)) cache.delete(key);
+    cache.set(key, outcome);
+  }
+  while (cache.size > MAX_AUDIT_OUTCOME_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+  return maxAuditId;
+}
+
+function matchAuditOutcome(
+  itemId: string,
+  cache: ReadonlyMap<string, AuditOutcome>,
+): AuditOutcome | undefined {
+  for (const { action, prefix } of AUDIT_ACTION_OUTCOMES) {
+    const outcome = cache.get(`${action}:${prefix}${itemId}`);
+    if (outcome) return outcome;
+  }
+  return undefined;
+}
+
 const TIMELINE_STATUS_LABEL: Record<TimelineStatus, string> = {
   pending: '待调度',
   unmatched: '未命中规则',
@@ -103,6 +164,27 @@ function timelineKind(kind: string): string {
 
 function readString(value: unknown): string {
   return typeof value === 'string' ? value : '';
+}
+
+function dbToVolume(duckDb: number): number {
+  return Math.min(1, Math.max(0, Math.pow(10, duckDb / 20)));
+}
+
+function isNotAllowedError(caught: unknown): boolean {
+  if (caught instanceof Error && caught.name === 'NotAllowedError') return true;
+  return isRecord(caught) && caught['name'] === 'NotAllowedError';
+}
+
+function buildPreviewUrl(
+  clipId: string,
+  bundleVersion?: string | null,
+  explicitUrl?: string | null,
+): string {
+  if (explicitUrl && explicitUrl.trim()) return explicitUrl;
+  if (bundleVersion && bundleVersion.trim()) {
+    return `/api/preview/${encodeURIComponent(bundleVersion)}/${encodeURIComponent(clipId)}`;
+  }
+  return `/api/preview/${encodeURIComponent(clipId)}`;
 }
 
 function roomToken(raw: string): string {
@@ -169,6 +251,12 @@ interface DyhubRoomList {
   rooms?: DyhubRoomInfo[];
 }
 
+interface DyhubRegisterResult {
+  registered: boolean;
+  reason: string;
+  room_id: string;
+}
+
 async function dyhubRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path.replace(/^\/api\//, '/api/console/dyhub/'), {
     ...init,
@@ -226,11 +314,14 @@ export function ConsoleB({
   interface ColdSceneConfig {
     weighted?: { weights: Record<string, number> };
     fixed_sequence?: string[];
+    cold_scene_trigger_ms?: number;
+    cold_scene_min_interval_ms?: number;
   }
 
   const [coldSceneStrategy, setColdSceneStrategy] = useState('round_robin');
   const [coldSceneConfig, setColdSceneConfig] = useState<ColdSceneConfig>({});
   const [coldSceneConfigBusy, setColdSceneConfigBusy] = useState(false);
+  const [audioBlocked, setAudioBlocked] = useState(false);
   const [liveItems, setLiveItems] = useState<LiveInteractionItem[]>([]);
   const [liveState, setLiveState] = useState('未连接');
   const [liveNote, setLiveNote] = useState('');
@@ -238,26 +329,30 @@ export function ConsoleB({
   const [sourceFilter, setSourceFilter] = useState('');
   const [kindFilter, setKindFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
+  const sceneConfigured = scenes.find((scene) => scene.key === currentScene)?.configured ?? false;
 
   const videoRefs = useRef<[HTMLVideoElement | null, HTMLVideoElement | null]>([null, null]);
+  const bgmAudioRef = useRef<HTMLAudioElement | null>(null);
+  const generalAudioRef = useRef<HTMLAudioElement | null>(null);
+  const audioBlockedRef = useRef(false);
+  const latestAudioStateRef = useRef<WsStatusAudio | null>(null);
+  const currentBgmUrlRef = useRef('');
+  const currentBundleVersionRef = useRef('');
+  const nonLiveRef = useRef(false);
   const activeSlotRef = useRef(0);
   const switchTokenRef = useRef(0);
   const clipsRef = useRef<PreviewClip[]>([]);
   const currentClipIdRef = useRef('');
   const currentSeqRef = useRef(0);
   const safeRef = useRef(false);
-  const followingObsRef = useRef(false);
-  const obsClockRef = useRef<{
-    clipId: string; position: number; receivedAt: number; playing: boolean;
-  } | null>(null);
-  const pendingObsClipRef = useRef('');
   const sceneConfiguredRef = useRef(true);
   const skuFilterRef = useRef('');
   const allClipsRef = useRef<PreviewClip[]>([]);
   const assetsVersionRef = useRef(assetsVersion);
   const seenLiveIdsRef = useRef<Set<string>>(new Set());
   const auditSyncFailedRef = useRef(false);
-  const auditCursorRef = useRef(0);
+  const auditCursorRef = useRef<number | null>(null);
+  const auditOutcomesRef = useRef<Map<string, AuditOutcome>>(new Map());
   // 预加载相关状态（仅预加载，不自动播放）
   const preloadClipIdRef = useRef<string>('');
   const preloadSeqRef = useRef(0);
@@ -297,39 +392,106 @@ export function ConsoleB({
   }, []);
 
   // 预加载下一个切片到 standby video（不播放，只缓冲）
-  const preloadNextClip = useCallback((clipId: string) => {
-    if (!clipId || clipId === preloadClipIdRef.current) return;
+  const preloadNextClip = useCallback((nextClipId: string) => {
+    if (!nextClipId || nextClipId === preloadClipIdRef.current) return;
+    const matched = clipsRef.current.find((c) => c.clip_id === nextClipId);
+    if (matched?.clip_type === 'music') return;
     const slot = 1 - activeSlotRef.current;
     const video = videoRefs.current[slot];
     if (!video) return;
 
-    preloadClipIdRef.current = clipId;
+    preloadClipIdRef.current = nextClipId;
     preloadSeqRef.current += 1;
     const seq = preloadSeqRef.current;
 
+    const previewUrl = buildPreviewUrl(
+      nextClipId,
+      matched?.bundle_version ?? currentBundleVersionRef.current,
+      matched?.url,
+    );
     video.muted = true;
     video.preload = 'auto';
-    video.src = `/api/preview/${encodeURIComponent(clipId)}?seq=${seq}`;
+    video.src = `${previewUrl}?seq=${seq}`;
     video.load(); // 触发预加载，不播放
   }, []);
 
-  const syncObsPosition = useCallback((video: HTMLVideoElement, clipId: string, force = false) => {
-    const clock = obsClockRef.current;
-    if (!clock || clock.clipId !== clipId || !Number.isFinite(video.duration) || video.duration <= 0) {
-      return null;
+  const syncBgmAudio = useCallback((
+    url: string,
+    cursorMs: number,
+    duckDb: number,
+    loop: boolean,
+  ) => {
+    const audioEl = bgmAudioRef.current;
+    if (!audioEl || !url) return;
+
+    audioEl.volume = dbToVolume(duckDb);
+    audioEl.loop = loop;
+
+    const seekToCursor = () => {
+      const targetSec = Math.max(0, cursorMs / 1000);
+      if (targetSec <= 0) return;
+      if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+        audioEl.currentTime = Math.min(targetSec, Math.max(0, audioEl.duration - 0.1));
+      } else {
+        audioEl.currentTime = targetSec;
+      }
+    };
+
+    if (currentBgmUrlRef.current !== url) {
+      currentBgmUrlRef.current = url;
+      audioEl.src = url;
+      if (cursorMs > 0) {
+        audioEl.addEventListener('loadedmetadata', seekToCursor, { once: true });
+      }
+      audioEl.load();
+    } else if (Math.abs(audioEl.currentTime * 1000 - cursorMs) > 1500) {
+      seekToCursor();
     }
-    const elapsed = clock.playing ? (performance.now() - clock.receivedAt) / 1000 : 0;
-    const target = Math.min(Math.max(0, video.duration - 0.05), clock.position + elapsed);
-    if (force || Math.abs(video.currentTime - target) > 0.35) {
-      video.currentTime = target;
-    }
-    return clock.playing;
+
+    if (audioBlockedRef.current || nonLiveRef.current) return;
+    void audioEl.play().catch((caught) => {
+      if (isNotAllowedError(caught)) {
+        audioBlockedRef.current = true;
+        setAudioBlocked(true);
+      }
+    });
   }, []);
 
-  const playClip = useCallback((nextClipId: string, reason: string): boolean => {
+  const unlockAudio = useCallback(() => {
+    audioBlockedRef.current = false;
+    setAudioBlocked(false);
+    const genAudio = generalAudioRef.current;
+    if (genAudio && genAudio.paused) {
+      const prevMuted = genAudio.muted;
+      genAudio.muted = true;
+      void genAudio.play().then(() => {
+        genAudio.pause();
+        genAudio.muted = prevMuted;
+      }).catch(() => {
+        genAudio.muted = prevMuted;
+      });
+    }
+    // 新增：解锁当前激活的视频槽位
+    const activeVideo = videoRefs.current[activeSlotRef.current];
+    if (activeVideo && activeVideo.paused) {
+      void activeVideo.play().catch(() => {});
+    }
+    const latest = latestAudioStateRef.current;
+    if (!latest || !latest.bgm_clip_id || latest.bgm_ended || nonLiveRef.current) {
+      return;
+    }
+    const url = buildPreviewUrl(latest.bgm_clip_id, latest.bundle_version, latest.url);
+    syncBgmAudio(url, latest.audio_cursor_ms, latest.duck_db, false);
+  }, [syncBgmAudio]);
+
+  const playClip = useCallback((
+    nextClipId: string,
+    reason: string,
+    options?: { bundleVersion?: string; url?: string; cursorMs?: number },
+  ): boolean => {
     // OBS may still be on air after B restarts in SAFE. Mirroring a
     // confirmed stream is read-only; keep blocking local playout in SAFE.
-    if (!nextClipId || (safeRef.current && reason !== 'obs.follow')) return false;
+    if (!nextClipId || safeRef.current || nonLiveRef.current) return false;
     const slot = 1 - activeSlotRef.current;
     const video = videoRefs.current[slot];
     if (!video) return false;
@@ -338,6 +500,7 @@ export function ConsoleB({
     currentSeqRef.current += 1;
     let settled = false;
     let fallbackTimer: number | null = null;
+    const cursorMs = options?.cursorMs ?? 0;
 
     const commit = async () => {
       if (settled || token !== switchTokenRef.current) return;
@@ -345,19 +508,30 @@ export function ConsoleB({
       if (fallbackTimer !== null) window.clearTimeout(fallbackTimer);
       video.removeEventListener('canplay', commit);
       video.muted = true;
+      if (cursorMs > 0) {
+        const targetSec = cursorMs / 1000;
+        if (Number.isFinite(video.duration) && video.duration > 0) {
+          video.currentTime = Math.min(targetSec, Math.max(0, video.duration - 0.1));
+        } else {
+          video.currentTime = targetSec;
+        }
+      }
       try {
-        const obsPlaying = reason === 'obs.follow' ? syncObsPosition(video, nextClipId, true) : null;
-        if (obsPlaying === false) video.pause();
-        else await video.play();
+        await video.play();
       } catch (caught) {
+        if (isNotAllowedError(caught)) {
+          // 浏览器自动播放策略阻止：需要用户手势解锁
+          setError('请点击页面任意位置启用视频播放');
+          videoBlockedRef.current = true;
+          setAudioBlocked(true);
+          return;
+        }
         if (token === switchTokenRef.current) {
-          if (reason === 'obs.follow') pendingObsClipRef.current = '';
           setError(`网页预览播放失败：${caught instanceof Error ? caught.message : String(caught)}`);
         }
         return;
       }
       if (token !== switchTokenRef.current) return;
-      if (reason === 'obs.follow') pendingObsClipRef.current = '';
       const previousSlot = activeSlotRef.current;
       // 瞬时切换 activeSlot：OBS 端已完成视频硬切 + 音频 120ms 交叉淡化
       // 前端仅需同步 activeSlot 状态，CSS 处理不透明度硬切（无 transition）
@@ -370,7 +544,7 @@ export function ConsoleB({
         preloadClipIdRef.current = '';
       }
       setLiveItems((current) => current.map((item) => (
-        (!safeRef.current || reason !== 'obs.follow') && item.scheduled === nextClipId && item.status === 'queued'
+        item.scheduled === nextClipId && item.status === 'queued'
           ? { ...item, status: 'playing' as const }
           : item
       )));
@@ -379,34 +553,34 @@ export function ConsoleB({
       // 旧视频在切换瞬间暂停（OBS 已隐藏，前端同步暂停释放资源）
       const old = videoRefs.current[previousSlot];
       if (old && previousSlot !== activeSlotRef.current) old.pause();
-
-      // 播放提交后，立即预加载下一片段（实现真正的双缓冲）
-      // 后端已推送下一个 play 帧，前端只需在本地预加载以备不时之需
-      const current = clipsRef.current.find((clip) => clip.clip_id === nextClipId);
-      const next = current ? outPose(current) : '';
-      if (next) {
-        const nextClip = clipsRef.current.find((c) => c.in_pose === next || c.semantic?.in_pose === next);
-        if (nextClip) preloadNextClip(nextClip.clip_id);
-      }
     };
 
     // 如果预加载的就是当前要播放的，直接使用预加载的 video（无需重新 load）
-    if (preloadClipIdRef.current === nextClipId && video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) {
+    if (
+      cursorMs <= 0 &&
+      preloadClipIdRef.current === nextClipId &&
+      video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA
+    ) {
       // 预加载已就绪，直接提交
-      commit();
+      void commit();
       return true;
     }
 
+    const previewUrl = buildPreviewUrl(
+      nextClipId,
+      options?.bundleVersion ?? currentBundleVersionRef.current,
+      options?.url,
+    );
     // 否则正常加载
     video.addEventListener('canplay', commit, { once: true });
     video.muted = true;
     video.preload = 'auto';
-    video.src = `/api/preview/${encodeURIComponent(nextClipId)}?seq=${currentSeqRef.current}`;
+    video.src = `${previewUrl}?seq=${currentSeqRef.current}`;
     video.load();
     // 缩短 fallback 到 800ms（预加载机制下大概率不会触发）
     fallbackTimer = window.setTimeout(commit, 800);
     return true;
-  }, [appendLog, preloadNextClip, syncObsPosition]);
+  }, [appendLog]);
 
   const handleEnded = useCallback((slot: number) => {
     if (slot !== activeSlotRef.current) return;
@@ -414,7 +588,6 @@ export function ConsoleB({
       item.status === 'playing' ? { ...item, status: 'played' as const } : item
     )));
     // 纯镜像模式：clip 结束不自动续播，等待后端 play 帧
-    // OBS 跟随模式由 followObs 轮询同步
   }, []);
 
   const [currentBundleVersion, setCurrentBundleVersion] = useState<string>('');
@@ -431,7 +604,10 @@ export function ConsoleB({
 
       // 从 status 获取当前激活的 bundle version
       const bundleVersion = nextStatus?.bundle_state?.bundle_version ?? nextIndex.bundle_version;
-      if (bundleVersion) setCurrentBundleVersion(bundleVersion);
+      if (bundleVersion) {
+        currentBundleVersionRef.current = bundleVersion;
+        setCurrentBundleVersion(bundleVersion);
+      }
 
       // 预览 clips：不过滤 bundle_version，显示场景下所有 bundle 的 clips
       const availableClips = sceneConfiguredRef.current
@@ -441,73 +617,11 @@ export function ConsoleB({
       const visibleClips = filterBySku(availableClips, skuFilterRef.current);
       setIndex({ ...nextIndex, clips: visibleClips, clip_count: visibleClips.length });
       clipsRef.current = visibleClips;
-      if (!currentClipIdRef.current && switchTokenRef.current === 0 && clipsRef.current[0]) {
-        playClip(clipsRef.current[0].clip_id, 'baseline');
-      }
       setError('');
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : String(caught));
     }
-  }, [playClip]);
-
-  useEffect(() => {
-    let alive = true;
-    let running = false;
-    const followObs = async () => {
-      if (running) return;
-      running = true;
-      try {
-        const snapshot = await get<ModeSnapshot>('/api/stream/status');
-        if (!alive) return;
-        setStream(snapshot);
-        if (snapshot.streaming === null) return;
-        const wasFollowing = followingObsRef.current;
-        followingObsRef.current = snapshot.streaming;
-        if (!snapshot.streaming) {
-          obsClockRef.current = null;
-          pendingObsClipRef.current = '';
-          if (wasFollowing) {
-            const current = videoRefs.current[activeSlotRef.current];
-            if (current?.ended) {
-              // 后端已停止推流，前端仅清理状态
-            }
-          }
-          return;
-        }
-        const clipId = snapshot.current_clip?.trim() ?? '';
-        const cursor = snapshot.media_cursor_ms;
-        const state = snapshot.media_state;
-        obsClockRef.current = typeof cursor === 'number' && Number.isFinite(cursor) && cursor >= 0 &&
-          (state === 'OBS_MEDIA_STATE_PLAYING' || state === 'OBS_MEDIA_STATE_PAUSED' || state === 'OBS_MEDIA_STATE_ENDED')
-          ? { clipId, position: cursor / 1000, receivedAt: performance.now(), playing: state === 'OBS_MEDIA_STATE_PLAYING' }
-          : null;
-        if (!clipId || pendingObsClipRef.current === clipId ||
-            !allClipsRef.current.some((clip) => clip.clip_id === clipId)) return;
-        const current = videoRefs.current[activeSlotRef.current];
-        if (currentClipIdRef.current !== clipId || (current?.ended && !obsClockRef.current)) {
-          pendingObsClipRef.current = clipId;
-          if (!playClip(clipId, 'obs.follow')) pendingObsClipRef.current = '';
-        } else if (current) {
-          const playing = syncObsPosition(current, clipId, current.ended);
-          if (playing === false) current.pause();
-          if (playing === true && current.paused && current.duration - current.currentTime > 0.1) {
-            current.muted = true;
-            void current.play().catch(() => { /* retry on the next OBS sample */ });
-          }
-        }
-      } catch {
-        // A polling failure is not evidence that OBS stopped.
-      } finally {
-        running = false;
-      }
-    };
-    void followObs();
-    const timer = window.setInterval(() => { void followObs(); }, 1000);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-    };
-  }, [playClip, syncObsPosition]);
+  }, []);
 
   useEffect(() => {
     skuFilterRef.current = skuFilter;
@@ -524,17 +638,20 @@ export function ConsoleB({
     void refresh();
   }, [assetsVersion, refresh]);
 
-  const refreshDyhub = useCallback(async () => {
+  const refreshDyhub = useCallback(async (targetRoom?: string) => {
+    const rawRoom = (targetRoom ?? dyhubRoom).trim();
+    const token = roomToken(rawRoom) || rawRoom;
     try {
       const [hooks, rooms] = await Promise.all([
         dyhubRequest<DyhubWebhookList>('/api/webhooks'),
         dyhubRequest<DyhubRoomList>('/api/rooms'),
       ]);
       const registered = hooks.webhooks?.some(
-        (target) => target.url.includes('/api/dyhub/callback'),
+        (target) => target.url.includes('/api/dyhub/callback')
+          && (!token || String(target.roomId) === token),
       ) === true;
       setDyhubWebhook(registered ? '已注册' : '未注册');
-      const room = rooms.rooms?.find((item) => item.roomId === dyhubRoom.trim());
+      const room = rooms.rooms?.find((item) => item.roomId === token);
       setDyhubRoomState(room ? room.status : '未连接');
     } catch {
       setDyhubWebhook('dyhub 不可用');
@@ -561,18 +678,14 @@ export function ConsoleB({
     setColdSceneConfigBusy(true);
     setError('');
     try {
-      await fetch(`/api/scene/${encodeURIComponent(currentScene)}/config`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          cold_scene_strategy: coldSceneStrategy,
-          cold_scene_config: coldSceneConfig,
-        }),
+      await patch<unknown>(`/api/scene/${encodeURIComponent(currentScene)}/config`, {
+        cold_scene_strategy: coldSceneStrategy,
+        cold_scene_config: coldSceneConfig,
       });
       await refreshColdSceneConfig();
       appendLog({ type: 'cold_scene_config.updated', message: JSON.stringify({ strategy: coldSceneStrategy, config: coldSceneConfig }), at: Date.now() });
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
+      setError(caught instanceof ApiError ? caught.message : caught instanceof Error ? caught.message : String(caught));
     } finally {
       setColdSceneConfigBusy(false);
     }
@@ -597,8 +710,19 @@ export function ConsoleB({
         body: JSON.stringify({ roomId: token }),
       });
       appendLog({ type: 'dyhub.connect', message: JSON.stringify(result), at: Date.now() });
+      try {
+        const linked = await post<DyhubRegisterResult>('/api/dyhub/register', {
+          room_id: token,
+        });
+        appendLog({ type: 'dyhub.link', message: JSON.stringify(linked), at: Date.now() });
+        if (!linked.registered) {
+          setError(`DyHub 回调注册失败：${linked.reason || '未知原因'}`);
+        }
+      } catch (regErr) {
+        setError(regErr instanceof Error ? regErr.message : String(regErr));
+      }
       setLiveRoom(token);
-      await refreshDyhub();
+      await refreshDyhub(token);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught));
     } finally {
@@ -616,7 +740,11 @@ export function ConsoleB({
   }, [presets]);
 
   useEffect(() => {
-    safeRef.current = status?.compliance_state === 'SAFE';
+    const compliance = status?.compliance_state;
+    safeRef.current = compliance === 'SAFE';
+    if (compliance) {
+      nonLiveRef.current = compliance !== 'AI_LIVE';
+    }
   }, [status]);
 
   useEffect(() => {
@@ -640,75 +768,188 @@ export function ConsoleB({
         if (alive) setError(caught instanceof ApiError ? caught.message : String(caught));
       }
       if (alive) await refresh();
-      if (alive) await refreshColdSceneConfig();
     };
     void bootstrap();
     const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
     const disconnect = connectWithRetry(
-      `${scheme}://${window.location.hostname}:8766/ws`,
+      `${scheme}://${window.location.host}/ws`,
       (state) => setBCoreState({ connecting: '连接中', connected: '已连接', reconnecting: '重连中' }[state]),
       (event) => {
-        const frame = parsePlaybackFrame(event.data);
-        if (!frame) return;
-        if (frame.kind === 'play') {
-          const clip = frame.data['clip_id'];
-          const eventId = frame.data['event_id'];
-          const bundleVersion = frame.data['bundle_version'];
-          const reason = frame.data['reason']; // Ticket 04: reason 字段
-          const clipIdValue = typeof clip === 'string' ? clip : '';
-          if (clipIdValue) {
-            playClip(clipIdValue, typeof reason === 'string' ? reason : 'event.play');
-            markScheduled(typeof eventId === 'string' ? eventId : '', clipIdValue);
-            // 同步 bundle_version：后端切换 bundle 时会在 play 帧中带上新的 bundle_version
-            if (typeof bundleVersion === 'string' && bundleVersion) {
-              setCurrentBundleVersion(bundleVersion);
-            }
-            return;
-          }
-        }
-        if (frame.kind === 'status') {
-          // Ticket 08: status 帧镜像
-          const streaming = frame.data['streaming'];
-          const currentClip = frame.data['current_clip'];
-          const mediaCursorMs = frame.data['media_cursor_ms'];
-          const mediaState = frame.data['media_state'];
-          const bundleVersion = frame.data['bundle_version'];
+        const msg = parseWsMessage(event.data);
+        if (!msg) return;
 
-          if (streaming === true) {
-            followingObsRef.current = true;
-            // 如果当前预览的 clip 与 OBS 不同，同步切换
-            if (typeof currentClip === 'string' && currentClip && currentClip !== currentClipIdRef.current) {
-              playClip(currentClip, 'status.sync');
-            }
-            // 更新 obsClockRef 用于位置同步
-            if (typeof mediaCursorMs === 'number' && mediaCursorMs >= 0 && typeof currentClip === 'string') {
-              const stateStr = typeof mediaState === 'string' ? mediaState : 'OBS_MEDIA_STATE_PLAYING';
-              obsClockRef.current = {
-                clipId: currentClip,
-                position: mediaCursorMs / 1000,
-                receivedAt: performance.now(),
-                playing: stateStr === 'OBS_MEDIA_STATE_PLAYING',
-              };
-            }
-          } else if (streaming === false) {
-            followingObsRef.current = false;
-            obsClockRef.current = null;
-            // 推流停止：暂停当前视频
-            const video = videoRefs.current[activeSlotRef.current];
-            if (video && !video.paused) {
-              video.pause();
-            }
+        if (msg.kind === 'video_play' || msg.kind === 'play') {
+          const { clip_id, bundle_version, url, cursor_ms, reason, event_id } = msg.data;
+          if (bundle_version) {
+            currentBundleVersionRef.current = bundle_version;
+            setCurrentBundleVersion(bundle_version);
           }
-          if (typeof bundleVersion === 'string' && bundleVersion) {
-            setCurrentBundleVersion(bundleVersion);
+          playClip(clip_id, reason ?? 'event.play', {
+            bundleVersion: bundle_version,
+            url,
+            cursorMs: cursor_ms,
+          });
+          markScheduled(event_id ?? '', clip_id);
+          return;
+        }
+
+        if (msg.kind === 'audio_play') {
+          const { clip_id, bundle_version, url, audio_cursor_ms, duration_ms, duck_db, loop } = msg.data;
+          const resolvedUrl = buildPreviewUrl(
+            clip_id,
+            bundle_version ?? currentBundleVersionRef.current,
+            url,
+          );
+          latestAudioStateRef.current = {
+            bgm_clip_id: clip_id,
+            bundle_version: bundle_version ?? (currentBundleVersionRef.current || null),
+            url: resolvedUrl,
+            audio_cursor_ms,
+            duration_ms: duration_ms ?? 0,
+            duck_db,
+            bgm_ended: false,
+          };
+          if (!nonLiveRef.current) {
+            syncBgmAudio(resolvedUrl, audio_cursor_ms, duck_db, loop ?? false);
           }
           return;
         }
-        const state = frame.data['state'];
-        const message = frame.data['message'];
+
+        if (msg.kind === 'audio_duck' || msg.kind === 'audio_restore') {
+          const { duck_db } = msg.data;
+          if (latestAudioStateRef.current) {
+            latestAudioStateRef.current = { ...latestAudioStateRef.current, duck_db };
+          }
+          if (bgmAudioRef.current) {
+            bgmAudioRef.current.volume = dbToVolume(duck_db);
+          }
+          return;
+        }
+
+        if (msg.kind === 'general_audio') {
+          const { url, duck_db, event_type } = msg.data;
+          if (bgmAudioRef.current) {
+            bgmAudioRef.current.volume = dbToVolume(duck_db);
+          }
+          if (latestAudioStateRef.current) {
+            latestAudioStateRef.current = { ...latestAudioStateRef.current, duck_db };
+          }
+          const genAudio = generalAudioRef.current;
+          if (genAudio && !nonLiveRef.current && !audioBlockedRef.current) {
+            genAudio.src = url;
+            genAudio.currentTime = 0;
+            void genAudio.play().catch((caught) => {
+              if (isNotAllowedError(caught)) {
+                audioBlockedRef.current = true;
+                setAudioBlocked(true);
+              }
+            });
+          }
+          appendLog({ type: 'general_audio', message: event_type, at: Date.now() });
+          return;
+        }
+
+        if (msg.kind === 'status') {
+          const data = msg.data;
+          const snapshot: ModeSnapshot = {
+            mode: data.mode,
+            streaming: data.streaming,
+            ...(data.obs_pipe_enabled !== undefined ? { obs_pipe_enabled: data.obs_pipe_enabled } : {}),
+            ...(data.compliance_state !== undefined ? { compliance_state: data.compliance_state } : {}),
+            ...(data.phase !== undefined ? { phase: data.phase } : {}),
+            ...(data.bundle_version !== undefined ? { bundle_version: data.bundle_version } : {}),
+            ...(data.current_clip !== undefined ? { current_clip: data.current_clip } : {}),
+            ...(data.media_cursor_ms !== undefined ? { media_cursor_ms: data.media_cursor_ms } : {}),
+            ...(data.media_state !== undefined ? { media_state: data.media_state } : {}),
+            ...(data.rtmp_endpoint_redacted !== undefined ? { rtmp_endpoint_redacted: data.rtmp_endpoint_redacted } : {}),
+            ...(data.restart_count !== undefined ? { restart_count: data.restart_count } : {}),
+            ...(data.last_error !== undefined ? { last_error: data.last_error } : {}),
+          };
+          setStream(snapshot);
+
+          if (data.bundle_version) {
+            currentBundleVersionRef.current = data.bundle_version;
+            setCurrentBundleVersion(data.bundle_version);
+          }
+
+          const complianceState = data.compliance_state;
+          if (complianceState) {
+            setStatus((prev) => prev ? { ...prev, compliance_state: complianceState } : prev);
+            const isNonLive = complianceState !== 'AI_LIVE';
+            nonLiveRef.current = isNonLive;
+            safeRef.current = complianceState === 'SAFE';
+            if (isNonLive) {
+              for (const video of videoRefs.current) {
+                if (video && !video.paused) video.pause();
+              }
+              if (bgmAudioRef.current && !bgmAudioRef.current.paused) {
+                bgmAudioRef.current.pause();
+              }
+              if (generalAudioRef.current && !generalAudioRef.current.paused) {
+                generalAudioRef.current.pause();
+              }
+              return;
+            }
+          }
+
+          if (!nonLiveRef.current) {
+            if (data.video) {
+              const { clip_id, bundle_version, url, cursor_ms } = data.video;
+              if (clip_id && clip_id !== currentClipIdRef.current) {
+                playClip(clip_id, 'sync', {
+                  bundleVersion: bundle_version,
+                  url,
+                  cursorMs: cursor_ms,
+                });
+              } else {
+                const activeVideo = videoRefs.current[activeSlotRef.current];
+                if (activeVideo) {
+                  if (Math.abs(activeVideo.currentTime * 1000 - cursor_ms) > 1500) {
+                    activeVideo.currentTime = Math.max(0, cursor_ms / 1000);
+                  }
+                  if (activeVideo.paused) {
+                    void activeVideo.play().catch(() => {});
+                  }
+                }
+              }
+            } else if (data.streaming === true && data.current_clip && data.current_clip !== currentClipIdRef.current) {
+              playClip(data.current_clip, 'sync');
+            }
+
+            if (data.audio !== undefined) {
+              latestAudioStateRef.current = data.audio;
+              const audio = data.audio;
+              if (audio && audio.bgm_clip_id && !audio.bgm_ended) {
+                const resolvedUrl = buildPreviewUrl(
+                  audio.bgm_clip_id,
+                  audio.bundle_version,
+                  audio.url,
+                );
+                syncBgmAudio(resolvedUrl, audio.audio_cursor_ms, audio.duck_db, false);
+              } else if (bgmAudioRef.current && !bgmAudioRef.current.paused) {
+                bgmAudioRef.current.pause();
+              }
+            }
+          }
+          return;
+        }
+
+        if (msg.kind === 'alert') {
+          appendLog({
+            type: msg.data.kind ?? 'alert',
+            clip_id: msg.data.clip_id,
+            state: msg.data.state,
+            message: msg.data.error ?? msg.data.message,
+            at: Date.now(),
+          });
+          return;
+        }
+
+        const state = msg.data['state'];
+        const message = msg.data['message'];
         appendLog({
-          type: frame.kind,
-          clip_id: typeof frame.data['clip_id'] === 'string' ? frame.data['clip_id'] : undefined,
+          type: msg.rawKind,
+          clip_id: typeof msg.data['clip_id'] === 'string' ? msg.data['clip_id'] : undefined,
           state: typeof state === 'string' ? state : undefined,
           message: typeof message === 'string' ? message : undefined,
           at: Date.now(),
@@ -719,7 +960,11 @@ export function ConsoleB({
       alive = false;
       disconnect();
     };
-  }, [appendLog, playClip, markScheduled, refresh]);
+  }, [appendLog, playClip, markScheduled, refresh, syncBgmAudio]);
+
+  useEffect(() => {
+    void refreshColdSceneConfig();
+  }, [refreshColdSceneConfig]);
 
   useEffect(() => {
     const token = roomToken(liveRoom);
@@ -762,6 +1007,7 @@ export function ConsoleB({
       seenLiveIdsRef.current.add(id);
       const mirror = readString(payload['platform']) === 'livehub'
         || readString(payload['rawMethod']) === 'livehub.mirror';
+      const cachedOutcome = mirror ? undefined : matchAuditOutcome(id, auditOutcomesRef.current);
       const item: LiveInteractionItem = {
         id,
         kind,
@@ -770,8 +1016,8 @@ export function ConsoleB({
         at: Date.now(),
         source: 'dyhub',
         scheduled: '',
-        note: mirror ? '镜像事件 · 不调度' : '待调度',
-        status: 'pending',
+        note: mirror ? '镜像事件 · 不调度' : (cachedOutcome?.note ?? '待调度'),
+        status: cachedOutcome?.status ?? 'pending',
       };
       setLiveItems((current) => [item, ...current].slice(0, 50));
     };
@@ -787,54 +1033,42 @@ export function ConsoleB({
 
   useEffect(() => {
     let alive = true;
+    let syncing = false;
     const syncAuditResults = async (): Promise<void> => {
+      if (syncing) return;
+      syncing = true;
       try {
-        // /api/audit 按 audit_id ASC 只返回最早的 200 行；必须用 cursor 增量
-        // 拉取，否则表内超过 200 行后新写入的未命中/限流审计永远读不到。
-        const audit = await get<{ items: AuditResultRow[] }>(
-          `/api/audit?limit=200&cursor=${auditCursorRef.current}`,
-        );
+        // 首次同步用 order=desc 直接拉取最新一屏（最近 200 行）并初始化游标，
+        // 避免大表从 cursor=0 逐页爬行追不上；命中结果写入有界缓存，保证刷新后
+        // 刚重进 liveItems 或审计先于 WS 到达的事件也能及时补标。
+        const isInitialTail = auditCursorRef.current === null;
+        const path = isInitialTail
+          ? `/api/audit?limit=${AUDIT_PAGE_LIMIT}&order=desc`
+          : `/api/audit?limit=${AUDIT_PAGE_LIMIT}&cursor=${auditCursorRef.current}`;
+        const audit = await get<{ items: AuditResultRow[] }>(path);
         if (!alive) return;
         auditSyncFailedRef.current = false;
-        const unmatched = new Set<string>();
-        const throttled = new Set<string>();
-        const rejected = new Set<string>();
-        const ignored = new Set<string>();
-        const degraded = new Set<string>();
-        for (const row of audit.items) {
-          if (row.action === 'clip_unmatched') unmatched.add(row.event_id);
-          if (row.action === 'clip_throttled') throttled.add(row.event_id);
-          // 新增：覆盖整包拒绝、realism拒绝、各类降级
-          if (row.action === 'clip_rejected') rejected.add(row.event_id);
-          if (row.action === 'clip_ignored') ignored.add(row.event_id);
-          if (row.action === 'clip_degraded') degraded.add(row.event_id);
+        const maxAuditId = recordAuditOutcomes(
+          auditOutcomesRef.current,
+          audit.items,
+          isInitialTail,
+        );
+        if (maxAuditId !== null) {
+          auditCursorRef.current = maxAuditId;
+        } else if (isInitialTail) {
+          auditCursorRef.current = 0;
         }
-        const last = audit.items[audit.items.length - 1];
-        if (last) auditCursorRef.current = last.audit_id;
-        setLiveItems((current) => current.map((item): LiveInteractionItem => {
-          if (item.source !== 'dyhub' || item.status !== 'pending') return item;
-          const unmatchedKey = `unmatched-dyhub-${item.id}`;
-          const throttledKey = `throttled-dyhub-${item.id}`;
-          const rejectedKey = `rejected-dyhub-${item.id}`;
-          const ignoredKey = `ignored-dyhub-${item.id}`;
-          const degradedKey = `degraded-dyhub-${item.id}`;
-          if (unmatched.has(unmatchedKey)) {
-            return { ...item, status: 'unmatched', note: '未命中规则' };
-          }
-          if (throttled.has(throttledKey)) {
-            return { ...item, status: 'throttled', note: '切换限流（12 次/分）' };
-          }
-          if (rejected.has(rejectedKey)) {
-            return { ...item, status: 'unmatched', note: '整包拒绝：索引缺失或池为空' };
-          }
-          if (ignored.has(ignoredKey)) {
-            return { ...item, status: 'unmatched', note: 'Realism引擎拒绝' };
-          }
-          if (degraded.has(degradedKey)) {
-            return { ...item, status: 'unmatched', note: '处理降级：内部错误' };
-          }
-          return item;
-        }));
+        setLiveItems((current) => {
+          let changed = false;
+          const next = current.map((item): LiveInteractionItem => {
+            if (item.source !== 'dyhub' || item.status !== 'pending') return item;
+            const outcome = matchAuditOutcome(item.id, auditOutcomesRef.current);
+            if (!outcome) return item;
+            changed = true;
+            return { ...item, status: outcome.status, note: outcome.note };
+          });
+          return changed ? next : current;
+        });
       } catch (caught) {
         if (!alive || auditSyncFailedRef.current) return;
         auditSyncFailedRef.current = true;
@@ -843,6 +1077,8 @@ export function ConsoleB({
           message: caught instanceof ApiError ? caught.message : String(caught),
           at: Date.now(),
         });
+      } finally {
+        syncing = false;
       }
     };
     void syncAuditResults();
@@ -870,6 +1106,14 @@ export function ConsoleB({
         video.removeAttribute('src');
         video.load();
       }
+      for (const audio of [bgmAudioRef.current, generalAudioRef.current]) {
+        if (!audio) continue;
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.load();
+      }
+      currentBgmUrlRef.current = '';
+      latestAudioStateRef.current = null;
       currentClipIdRef.current = '';
       currentSeqRef.current = 0;
       setClipId('');
@@ -886,8 +1130,6 @@ export function ConsoleB({
       setEventKind(first?.key ?? 'chat');
       await refresh();
       await refreshColdSceneConfig();
-      const clip = clipsRef.current[0];
-      if (result.configured && clip) playClip(clip.clip_id, 'scene.switch');
       const versions = result.bundle_versions?.length ? result.bundle_versions.join(', ') : (result.primary_bundle_version ?? '未配置资源');
       appendLog({
         type: 'scene.switch',
@@ -925,10 +1167,6 @@ export function ConsoleB({
           at: Date.now(),
         });
       }
-      const clips = decision?.clips ?? [];
-      if ((decision?.played ?? 0) > 0 && clips.length > 0) {
-        playClip(clips[0], 'event.play');
-      }
       await refresh();
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : String(caught));
@@ -943,7 +1181,7 @@ export function ConsoleB({
     try {
       const result = await post<StreamResult>('/api/stream/start', {
         request_id: `web-stream-start-${Date.now()}`,
-        room_id: dyhubRoom.trim() || undefined,
+        room_id: roomToken(dyhubRoom.trim()) || undefined,
       });
       appendLog({ type: 'stream.start', message: JSON.stringify(result), at: Date.now() });
       if (result.accepted) {
@@ -991,14 +1229,11 @@ export function ConsoleB({
         reason: 'web console action',
       });
       if (path === '/api/recover') {
-        // SAFE 期间预览被暂停且视频已 ended；恢复后需主动重启播放队列。
+        // 纯镜像：恢复后等待后端 play / status 帧驱动预览，不在本地自播。
         safeRef.current = false;
-        // 重置预加载状态
         preloadClipIdRef.current = '';
         preloadSeqRef.current = 0;
-        const resume = currentClipIdRef.current || clipsRef.current[0]?.clip_id || '';
         currentClipIdRef.current = '';
-        if (resume) playClip(resume, 'recover');
       }
       await refresh();
       await onModeChanged();
@@ -1037,6 +1272,11 @@ export function ConsoleB({
           <p>切片预览、事件注入、紧急制动与推流状态</p>
         </div>
         <div className="actions">
+          {audioBlocked && (
+            <button className="btn primary" type="button" onClick={unlockAudio}>
+              点击开启声音
+            </button>
+          )}
           <button className="btn danger" type="button" disabled={busy} onClick={() => void brake('/api/emergency_stop')}>
             紧急制动 → SAFE
           </button>
@@ -1137,6 +1377,52 @@ export function ConsoleB({
               <p className="hint">格式: ["bundle_group_name1", "bundle_group_name2", ...]</p>
             </div>
           )}
+          <div className="field">
+            <label htmlFor="cold-scene-trigger-ms">冷场触发阈值 (ms)</label>
+            <input
+              id="cold-scene-trigger-ms"
+              type="number"
+              min={0}
+              step={1000}
+              value={coldSceneConfig.cold_scene_trigger_ms ?? ''}
+              placeholder="默认 60000"
+              disabled={coldSceneConfigBusy}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setColdSceneConfig((prev) => {
+                  if (raw === '') {
+                    const { cold_scene_trigger_ms: _, ...rest } = prev;
+                    return rest;
+                  }
+                  const num = Number(raw);
+                  return Number.isFinite(num) ? { ...prev, cold_scene_trigger_ms: num } : prev;
+                });
+              }}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="cold-scene-min-interval-ms">冷场最小切换间隔 (ms)</label>
+            <input
+              id="cold-scene-min-interval-ms"
+              type="number"
+              min={0}
+              step={1000}
+              value={coldSceneConfig.cold_scene_min_interval_ms ?? ''}
+              placeholder="默认 10000"
+              disabled={coldSceneConfigBusy}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setColdSceneConfig((prev) => {
+                  if (raw === '') {
+                    const { cold_scene_min_interval_ms: _, ...rest } = prev;
+                    return rest;
+                  }
+                  const num = Number(raw);
+                  return Number.isFinite(num) ? { ...prev, cold_scene_min_interval_ms: num } : prev;
+                });
+              }}
+            />
+          </div>
           <div className="actions">
             <button
               className="btn primary"
@@ -1177,16 +1463,18 @@ export function ConsoleB({
             <select id="clip-select" value={clipId} onChange={(e) => {
               const value = e.target.value;
               if (!value) return;
-              playClip(value, 'manual');
+              preloadNextClip(value);
             }}>
-              {index?.clips.map((clip) => (
-                <option key={clip.clip_id} value={clip.clip_id}>
-                  {clip.clip_id}
-                  {clip.product_id ? ` · ${clip.product_id}` : ''}
-                  {clip.action ? ` · ${clip.action}` : ''}
-                  {clip.has_variable_info ? ' · 含可变信息' : ''}
-                </option>
-              ))}
+              {(index?.clips ?? [])
+                .filter((clip) => clip.clip_type !== 'music')
+                .map((clip) => (
+                  <option key={clip.clip_id} value={clip.clip_id}>
+                    {clip.clip_id}
+                    {clip.product_id ? ` · ${clip.product_id}` : ''}
+                    {clip.action ? ` · ${clip.action}` : ''}
+                    {clip.has_variable_info ? ' · 含可变信息' : ''}
+                  </option>
+                ))}
             </select>
           </div>
           <div className="video-wrap">
@@ -1206,6 +1494,8 @@ export function ConsoleB({
               playsInline
               onEnded={() => handleEnded(1)}
             />
+            <audio ref={bgmAudioRef} preload="auto" style={{ display: 'none' }} />
+            <audio ref={generalAudioRef} preload="auto" style={{ display: 'none' }} />
           </div>
           <p className="hint">{currentBundleVersion || index?.bundle_version || '无 ACTIVE 资源包'} · Range 206 · 零上游调用 · A/B 淡入衔接</p>
         </Card>
@@ -1276,11 +1566,12 @@ export function ConsoleB({
               <Stat label="endpoint" value={stream?.rtmp_endpoint_redacted || '—'} />
             </div>
             {stream?.last_error ? <p className="hint">{stream.last_error}</p> : null}
+            {!sceneConfigured ? <p className="hint">当前场景未配置资源包，无法开始推流。</p> : null}
             <div className="actions">
               <button
                 className="btn primary"
                 type="button"
-                disabled={busy || stream?.streaming !== false}
+                disabled={busy || !sceneConfigured || (stream?.obs_pipe_enabled ?? stream?.streaming) === true}
                 onClick={() => void startStream()}
               >
                 开始推流
@@ -1288,13 +1579,13 @@ export function ConsoleB({
               <button
                 className="btn danger"
                 type="button"
-                disabled={busy || stream?.streaming !== true}
+                disabled={busy || (stream?.obs_pipe_enabled ?? stream?.streaming) !== true}
                 onClick={() => void stopStream()}
               >
                 停止推流
               </button>
             </div>
-            <p className="hint">切片写入 OBS 媒体源「媒体」，切到 AI_LIVE 场景并由 OBS 推流；RTMP 地址在 OBS 设置中配置。</p>
+            <p className="hint">双静音视频槽（媒体A/媒体B）+ 独立音频源（BGM音频/互动音频）同步切到 AI_LIVE 场景并由 OBS 推流；RTMP 地址在 OBS 设置中配置。</p>
           </Card>
 
           <Card title="DyHub 事件接入">
@@ -1311,7 +1602,7 @@ export function ConsoleB({
               <Stat label="房间状态" value={dyhubRoomState} />
               <Stat label="回调 Webhook" value={dyhubWebhook} />
             </div>
-            <div className="actions">
+          <div className="actions">
               <button
                 className="btn"
                 type="button"
@@ -1331,12 +1622,12 @@ export function ConsoleB({
             </div>
             <p className="hint">
               B-core 启动时按 <code>DYHUB_ROOM_ID</code> 把 <code>/api/dyhub/callback</code> 幂等注册到 dyhub，
-              开始推流时会再次补注册；弹幕事件经 Webhook 回到播出调度，结果不回写 dyhub。
+              连接/切换房间与开始推流时会同步重注册到当前房间；弹幕事件经 Webhook 回到播出调度，结果不回写 dyhub。
             </p>
           </Card>
 
           <Card title="事件测试台">
-            <div className="actions">
+          <div className="actions">
               {presets.map((preset, index) => (
                 <button
                   key={`${preset.key}-${preset.label}-${index}`}
@@ -1374,7 +1665,7 @@ export function ConsoleB({
                 ))}
               </select>
             </div>
-            <div className="actions">
+          <div className="actions">
               <button className="btn primary" type="button" disabled={busy} onClick={() => void sendEvent()}>发送事件</button>
             </div>
             <ErrorText message={error} />

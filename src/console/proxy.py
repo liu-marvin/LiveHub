@@ -18,7 +18,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Protocol
 from urllib import error as urlerror
 from urllib import parse as urlparse
 from urllib import request as urlrequest
@@ -77,6 +77,19 @@ def response_headers(upstream: dict[str, str]) -> dict[str, str]:
     return out
 
 
+def _extract_response_headers(raw_headers: Any) -> dict[str, str]:
+    """从传输层原始响应头中按白名单采集响应头，缺省 content-type 回退 JSON。"""
+    if not raw_headers:
+        return {"content-type": "application/json"}
+    out = {
+        str(k).lower(): str(v)
+        for k, v in raw_headers.items()
+        if str(k).lower() in _RESPONSE_HEADER_WHITELIST
+    }
+    out.setdefault("content-type", "application/json")
+    return out
+
+
 class RequestsTransport:
     """首选传输；惰性导入 requests，使模块导入安全。"""
 
@@ -104,7 +117,7 @@ class RequestsTransport:
         return RawResponse(
             status_code=int(resp.status_code),
             content=resp.content,
-            headers={"content-type": resp.headers.get("Content-Type", "application/json")},
+            headers=_extract_response_headers(resp.headers),
         )
 
 
@@ -133,16 +146,15 @@ class UrllibTransport:
                 return RawResponse(
                     status_code=int(resp.status),
                     content=resp.read(),
-                    headers={"content-type": resp.headers.get("Content-Type", "application/json")},
+                    headers=_extract_response_headers(resp.headers),
                 )
         except urlerror.HTTPError as exc:
             # HTTPError 本身就是上游响应（例如 404/409/422）——
             # 原样透传其状态和正文，绝不转成 503。
-            response_headers = exc.headers or {}
             return RawResponse(
                 status_code=int(exc.code),
                 content=exc.read(),
-                headers={"content-type": response_headers.get("Content-Type", "application/json")},
+                headers=_extract_response_headers(exc.headers),
             )
 
 

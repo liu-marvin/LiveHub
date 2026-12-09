@@ -40,7 +40,12 @@ class SceneEnv:
 
 def _clip_ids(bundles: Path, version: str) -> set[str]:
     manifest = json.loads((bundles / version / "manifest.json").read_text(encoding="utf-8"))
-    return {str(clip["clip_id"]) for clip in manifest["clips"]}
+    # 五索引按调度语义只收 main clip；opening / music / ending 不进入调度索引。
+    return {
+        str(clip["clip_id"])
+        for clip in manifest["clips"]
+        if clip.get("clip_type", "main") == "main"
+    }
 
 
 def _active_payload(env: SceneEnv) -> dict:

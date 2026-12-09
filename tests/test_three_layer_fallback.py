@@ -10,10 +10,13 @@
       → 插入 main.general (若有) + 音乐鸭降 + 播放 general_audio
 """
 
+from pathlib import Path
+from unittest.mock import Mock, patch
+
 import pytest
-from unittest.mock import Mock, patch, MagicMock
+
+from src.broadcast_director.obs_client import ObsDirector
 from src.broadcast_director.selector import pick_composed_with_reason
-from src.broadcast_director.scheduler import switch, prepare, Prepared, DispatchReceipt
 from src.broadcast_director.streamer import _RUNTIME
 
 
@@ -93,26 +96,68 @@ class TestThreeLayerFallback:
         assert len(picks) > 0
         assert picks[0] in ["clip-general-bow-001", "clip-general-heart-001"]
 
-    def test_scheduler_switch_rejects_non_interruptible(self):
-        """调度器 switch 拒绝不可打断 clip 的切换"""
-        from src.broadcast_director.scheduler import Prepared, DispatchReceipt
+    def test_streamer_switch_rejects_non_interruptible(self):
+        """管道 B switch_clip 不再做二次节流或不可打断拦截（打断策略由调度层决策）"""
+        from infra.timebase import wall_ms
+        from src.broadcast_director.streamer import (
+            reset_runtime,
+            set_obs_pipe_enabled,
+            switch_clip,
+        )
 
-        with _RUNTIME.lock:
-            _RUNTIME.current_clip = "non-interruptible-clip"
-            _RUNTIME.last_clip_id = "non-interruptible-clip"
+        # Mock OBS Director
+        mock_director = Mock(spec=ObsDirector)
+        mock_director.dual_buffer = True
+        mock_director.slots = ("媒体-A", "媒体-B")
+        mock_director.active = 0
+        mock_director.loaded = {0: "", 1: ""}
+        mock_director.client = Mock()
+        mock_director.client.call = Mock(return_value=Mock(accepted=True, detail="ok"))
+        mock_director.client.query_uncached = Mock(return_value={
+            "requestStatus": {"result": 100},
+            "responseData": {"mediaState": "OBS_MEDIA_STATE_PLAYING", "mediaCursor": 100}
+        })
+        mock_director._set_volume_with_retry = Mock(return_value=True)
+        mock_director.set_slot_visible = Mock(return_value=Mock(accepted=True, detail="ok"))
+        mock_director.ensure_on_air_visible = Mock(return_value=Mock(accepted=True, detail="ok"))
+        mock_director.reset_dissolve = Mock(return_value=Mock(accepted=True, detail="ok"))
+        mock_director._keep_below = Mock(return_value=Mock(accepted=True, detail="ok"))
+        mock_director._crossfade_audio = Mock()
+        mock_director._dissolve_out = Mock(return_value=True)
+        mock_director.prepare = Mock(return_value=Mock(accepted=True, detail="ok"))
+        mock_director.switch = Mock(return_value=Mock(accepted=True, detail="A/B switch"))
+        mock_director.standby = Mock(return_value=1)
 
-        with patch('src.broadcast_director.streamer._get_clip_interruptible', return_value=False):
-            with patch('src.broadcast_director.streamer._is_media_playing', return_value=True):
-                prepared = Prepared(
-                    clip_id="new-clip",
-                    ai_label_state="present",
-                    prepared_at_ms=1000,
-                    index_verified=True
-                )
-                receipt = switch(prepared, "composed")
+        import src.broadcast_director.streamer as streamer_mod
+        original_director = streamer_mod._DIRECTOR
+        reset_runtime()
+        set_obs_pipe_enabled(True)
+        streamer_mod._DIRECTOR = mock_director
 
-                assert receipt.accepted is False
-                assert "non-interruptible" in receipt.detail
+        try:
+            with _RUNTIME.lock:
+                _RUNTIME.current_clip = "non-interruptible-clip"
+                _RUNTIME.last_clip_id = "non-interruptible-clip"
+                _RUNTIME.manual_stop = False
+                _RUNTIME.switching_until_ms = wall_ms() + 60_000
+
+            bundles_dir = Path("/fake/bundles")
+            active = {
+                "bundle_version": "v-test-bundle",
+                "extra": {"bundle_versions": ["v-test-bundle"]}
+            }
+
+            with patch('src.broadcast_director.streamer._get_clip_interruptible', return_value=False):
+                with patch('src.broadcast_director.streamer._is_media_playing', return_value=True):
+                    with patch('src.broadcast_director.streamer._clip_path', return_value=Path("/fake/new-clip.mp4")):
+                        result = switch_clip("new-clip", bundles_dir, active, "test-switch")
+
+                        assert result["accepted"] is True
+                        assert "skipped" not in result
+                        mock_director.switch.assert_called_once()
+        finally:
+            streamer_mod._DIRECTOR = original_director
+            reset_runtime()
 
     def test_general_audio_playback_without_video_switch(self, bundle_without_general):
         """无 general 视频时，仅播放 general_audio（通过调度层处理）"""

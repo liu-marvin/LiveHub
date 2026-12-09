@@ -7,6 +7,7 @@ A 库文件，因此被禁止。
 from __future__ import annotations
 
 import sqlite3
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -45,12 +46,11 @@ class BState:
     rank: Any = None
     # 新架构：场景控制器（管理 bundle 状态机）
     scene_controller: Any = None
-    # General Audio 管理器
-    general_audio_manager: Any = None
-    # 冷场策略引擎
-    cold_scene_engine: Any = None
-    # 互动追踪器
-    interaction_tracker: Any = None
+    # 执行层核心与共享状态锁
+    playout_executor: Any = None
+    obs_pipe_enabled: bool = False
+    general_audio_dir: Path | None = None
+    db_lock: threading.RLock = field(default_factory=threading.RLock)
 
 
 def build_default_state(db_path: str | Path | None = None,

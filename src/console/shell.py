@@ -22,11 +22,13 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import requests
-from fastapi import Depends, FastAPI, Request
+import websockets
+from fastapi import Depends, FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
 from shared_core.policy_config import assert_client_safe, load_policy
+from shared_core.policy_config import get as policy_get
 
 from . import local_api, preview, proxy, ratelimit
 from .envelope import envelope_err, envelope_ok, new_trace_id
@@ -113,6 +115,23 @@ def _serve_react_or_legacy(pages_dir: Path, legacy: str, trace_id: str) -> Respo
     return _serve_page(pages_dir, legacy, "text/html", trace_id)
 
 
+def _resolve_ws_upstream(shell: ShellState) -> str:
+    """解析 B 侧 WebSocket 上游地址（优先 shell.bases['B']，回退 backend_b_url）。"""
+    base = (shell.bases or {}).get("B")
+    if not base:
+        base = str(policy_get("backend_b_url", "http://127.0.0.1:8766", shell.cfg))
+    base = base.strip().rstrip("/")
+    if base.startswith("https://"):
+        ws_base = "wss://" + base[len("https://"):]
+    elif base.startswith("http://"):
+        ws_base = "ws://" + base[len("http://"):]
+    elif base.startswith(("ws://", "wss://")):
+        ws_base = base
+    else:
+        ws_base = "ws://" + base
+    return ws_base + "/ws"
+
+
 def create_app(
     routes: RouteTable | None = None,
     *,
@@ -190,8 +209,14 @@ def create_app(
             # mp4，支持 Range 206。在目标分支之前拦截，
             # 因此绝不会尝试上游调用（零上游不变量 D-B6）。
             if full_path == "/api/preview" or full_path.startswith(PREVIEW_PREFIX):
+                raw_path = request.scope.get("raw_path")
+                preview_path = full_path
+                if isinstance(raw_path, (bytes, bytearray)):
+                    decoded_raw = raw_path.decode("latin-1")
+                    if "%2f" in decoded_raw.lower():
+                        preview_path = decoded_raw
                 return preview.handle(
-                    full_path, request.method, raw_headers, cfg, trace_id
+                    preview_path, request.method, raw_headers, cfg, trace_id
                 )
             if route.target == "local":
                 local = local_api.handle_local(full_path, query, policy=cfg, trace_id=trace_id)
@@ -268,6 +293,63 @@ def create_app(
 
     app.add_api_route("/api/{path:path}", _dispatch, methods=_METHODS)
     app.add_api_route("/api", _dispatch_root, methods=_METHODS)
+
+    @app.websocket("/ws")
+    async def ws_proxy(websocket: WebSocket) -> None:
+        shell: ShellState = websocket.app.state.shell_state
+        upstream_url = _resolve_ws_upstream(shell)
+        await websocket.accept()
+        try:
+            async with websockets.connect(upstream_url) as upstream:
+                async def _client_to_upstream() -> None:
+                    try:
+                        while True:
+                            msg = await websocket.receive()
+                            if msg.get("type") == "websocket.disconnect":
+                                break
+                            if msg.get("text") is not None:
+                                await upstream.send(msg["text"])
+                            elif msg.get("bytes") is not None:
+                                await upstream.send(msg["bytes"])
+                    except WebSocketDisconnect:
+                        pass
+
+                async def _upstream_to_client() -> None:
+                    try:
+                        async for message in upstream:
+                            if isinstance(message, bytes):
+                                await websocket.send_bytes(message)
+                            else:
+                                await websocket.send_text(message)
+                    except websockets.exceptions.ConnectionClosed:
+                        pass
+
+                t1 = asyncio.create_task(_client_to_upstream())
+                t2 = asyncio.create_task(_upstream_to_client())
+                done, pending = await asyncio.wait(
+                    {t1, t2}, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in pending:
+                    task.cancel()
+                for task in pending:
+                    try:
+                        await task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                for task in done:
+                    if not task.cancelled():
+                        exc = task.exception()
+                        if exc is not None and not isinstance(
+                            exc, (WebSocketDisconnect, websockets.exceptions.ConnectionClosed)
+                        ):
+                            raise exc
+        except Exception:
+            pass
+        finally:
+            try:
+                await websocket.close()
+            except Exception:
+                pass
 
     @app.get("/", include_in_schema=False)
     def index(shell: ShellStateDep) -> Response:

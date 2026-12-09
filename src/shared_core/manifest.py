@@ -41,6 +41,14 @@ def build_manifest(contracts: list[dict], reviews: dict[str, dict],
             "contract_id": c["contract_id"],
             "media": c["media"]["path"],
             "media_sha256": c["media"]["sha256"],
+            "media_kind": str(c["media"].get("kind") or "video"),
+            "duration_ms": int(c["media"].get("duration_ms") or 0),
+            "clip_type": str(c["semantic"].get("clip_type") or c.get("clip_type") or "main"),
+            "clip_phase": str(
+                c["semantic"].get("clip_phase")
+                or c["semantic"].get("clip_category")
+                or "main"
+            ),
             "spec_profile": c["spec_profile"],
             "product_id": str(c["semantic"]["transcript"].get("product") or ""),
             "semantic": {

@@ -20,13 +20,15 @@ REQUIRED_TOP = (
     "ref_versions_json", "license", "compliance", "produced_by", "produced_at_ms",
 )
 REQUIRED_MEDIA = ("path", "codec", "width", "height", "fps", "duration_ms", "sha256", "implicit_label")
+REQUIRED_MEDIA_AUDIO = ("path", "codec", "duration_ms", "sha256", "implicit_label")
+MEDIA_KINDS = frozenset({"video", "audio"})
 REQUIRED_SEMANTIC = ("clip_id", "kind", "transcript", "scene", "in_seam_ms", "out_seam_ms",
                      "tone", "expression", "intent", "role", "topic")
 ROLE_VALUES = frozenset({"ack", "core", "tail", "repeat", "single"})
 # SKU 切片扩展字段：全部可选，旧合同/manifest 不得因缺失而被拒绝。
 CLIP_CATEGORIES = frozenset({
     "opening", "introduction", "demonstration", "qa", "interaction",
-    "transition", "marketing", "rhythm", "fallback",
+    "transition", "marketing", "rhythm", "outro", "music", "fallback",
 })
 COMMON_CATEGORIES = frozenset({
     "opening", "interaction", "transition", "rhythm", "fallback",
@@ -99,14 +101,25 @@ def _validate_v2_impl(c: dict) -> Validated | Rejected:
         return Rejected("compliance.review.checker must be offline_gate")
 
     media = c["media"]
-    miss = _missing(media, REQUIRED_MEDIA, "media.")
+    if not isinstance(media, dict):
+        return Rejected("media must be an object")
+    media_kind = media.get("kind", "video")
+    if not isinstance(media_kind, str) or media_kind not in MEDIA_KINDS:
+        return Rejected(f"media.kind invalid: {media_kind}")
+    required_media = REQUIRED_MEDIA_AUDIO if media_kind == "audio" else REQUIRED_MEDIA
+    miss = _missing(media, required_media, "media.")
     if miss:
         return Rejected(miss)
+    duration_ms = media.get("duration_ms")
+    if (isinstance(duration_ms, bool)
+            or not isinstance(duration_ms, (int, float))
+            or int(duration_ms) <= 0):
+        return Rejected("media.duration_ms must be > 0")
     digest = media["sha256"]
     if (not isinstance(digest, str) or len(digest) != 64
             or any(ch not in "0123456789abcdefABCDEF" for ch in digest)):
         return Rejected("media.sha256 must be a 64-char hex digest")
-    if int(media["fps"]) < 24:
+    if media_kind == "video" and int(media["fps"]) < 24:
         return Rejected("fps < 24")
     if not isinstance(media.get("implicit_label"), dict) or not media["implicit_label"]:
         return Rejected("media.implicit_label missing")

@@ -112,11 +112,24 @@ def _audit(query: dict[str, str], policy: dict | None, trace_id: str) -> LocalRe
         return parsed
     limit, cursor = parsed
 
+    raw_order = (query.get("order") or "asc").strip().lower()
+    if raw_order == "asc":
+        order_dir = "ASC"
+        cursor_op = ">"
+    elif raw_order == "desc":
+        order_dir = "DESC"
+        cursor_op = "<"
+    else:
+        return LocalResult(
+            422,
+            envelope_payload(422, "order must be 'asc' or 'desc'", None, trace_id),
+        )
+
     # 只拼接常量子句片段；每个用户值都被绑定。
     clauses: list[str] = []
     args: list[Any] = []
     if cursor is not None:
-        clauses.append("audit_id > ?")
+        clauses.append(f"audit_id {cursor_op} ?")
         args.append(cursor)
     if query.get("env"):
         clauses.append("env = ?")
@@ -144,7 +157,7 @@ def _audit(query: dict[str, str], policy: dict | None, trace_id: str) -> LocalRe
         # occurred_at 仅用于显示 / 辅助过滤返回，绝不排序。
         rows = _rows(
             conn,
-            f"SELECT {_AUDIT_COLUMNS} FROM audit_event{where} ORDER BY audit_id ASC LIMIT ?",
+            f"SELECT {_AUDIT_COLUMNS} FROM audit_event{where} ORDER BY audit_id {order_dir} LIMIT ?",
             tuple(args) + (limit + 1,),
         )
         total_row = conn.execute(
@@ -163,7 +176,7 @@ def _audit(query: dict[str, str], policy: dict | None, trace_id: str) -> LocalRe
         "items": items,
         "next_cursor": next_cursor,
         "total": total,
-        "order_by": "audit_id ASC",
+        "order_by": f"audit_id {order_dir}",
         "note": "occurred_at is display-only / auxiliary filter; audit_id is the time truth",
         "env": _server_env(),
     }

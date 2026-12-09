@@ -5,14 +5,20 @@
 - A/B 双缓冲无缝切换：预加载 standby → 120ms 音频交叉淡化 → 瞬时视频切换
 """
 
-import pytest
-from unittest.mock import Mock, patch, MagicMock
 from pathlib import Path
+from unittest.mock import Mock, patch
+
+import pytest
+
+from src.broadcast_director.obs_client import ObsDirector
 from src.broadcast_director.streamer import (
-    switch_clip, switch_bundle, watch_media, _RUNTIME, _get_director, play_music_clip
+    _RUNTIME,
+    set_obs_pipe_enabled,
+    switch_clip,
 )
-from src.broadcast_director.obs_client import ObsDirector, MEDIA_PLAYING, MEDIA_ENDED
-from src.broadcast_director.bundle_importer import switch_scene_pointer
+from src.broadcast_director.streamer import (
+    reset_runtime as streamer_reset_runtime,
+)
 
 
 class TestSmoothTransition:
@@ -31,12 +37,14 @@ class TestSmoothTransition:
             "requestStatus": {"result": 100},
             "responseData": {"mediaState": "OBS_MEDIA_STATE_PLAYING", "mediaCursor": 100}
         })
+        director.set_audio_volume = Mock(return_value=Mock(accepted=True, detail="ok"))
+        director.load_and_play_audio = Mock(return_value=Mock(accepted=True, detail="ok"))
+        director.load_video_and_seek = Mock(return_value=Mock(accepted=True, detail="ok"))
         director._set_volume_with_retry = Mock(return_value=True)
         director.set_slot_visible = Mock(return_value=Mock(accepted=True, detail="ok"))
         director.ensure_on_air_visible = Mock(return_value=Mock(accepted=True, detail="ok"))
         director.reset_dissolve = Mock(return_value=Mock(accepted=True, detail="ok"))
         director._keep_below = Mock(return_value=Mock(accepted=True, detail="ok"))
-        director._crossfade_audio = Mock(return_value=True)
         director._dissolve_out = Mock(return_value=True)
         director.prepare = Mock(return_value=Mock(accepted=True, detail="ok"))
         director.switch = Mock(return_value=Mock(accepted=True, detail="A/B switch"))
@@ -45,23 +53,14 @@ class TestSmoothTransition:
 
     @pytest.fixture(autouse=True)
     def reset_runtime(self):
-        with _RUNTIME.lock:
-            _RUNTIME.current_clip = ""
-            _RUNTIME.last_clip_id = ""
-            _RUNTIME.switching_until_ms = 0
-            _RUNTIME.last_error = ""
-            _RUNTIME.manual_stop = False
+        streamer_reset_runtime()
+        set_obs_pipe_enabled(True)
         yield
-        with _RUNTIME.lock:
-            _RUNTIME.current_clip = ""
-            _RUNTIME.last_clip_id = ""
-            _RUNTIME.manual_stop = False
+        streamer_reset_runtime()
 
     def test_switch_bundle_plays_ending_clip_then_opening(self, mock_director):
         """切换 bundle 时：播放当前 bundle 退场 clip → 过渡 → 下一 bundle 开场 clip + 音乐"""
         import src.broadcast_director.streamer as streamer_mod
-        import src.broadcast_director.bundle_importer as importer_mod
-        from infra.timebase import wall_ms
         original_director = streamer_mod._DIRECTOR
         streamer_mod._DIRECTOR = mock_director
 
@@ -231,6 +230,7 @@ class TestStreamingPipe:
             _RUNTIME.manual_stop = False
             _RUNTIME.streaming = False
             _RUNTIME.started_at_ms = 0
+            _RUNTIME.user_stopped = False
         yield
         with _RUNTIME.lock:
             _RUNTIME.current_clip = ""
@@ -238,15 +238,17 @@ class TestStreamingPipe:
             _RUNTIME.manual_stop = False
             _RUNTIME.streaming = False
             _RUNTIME.started_at_ms = 0
+            _RUNTIME.user_stopped = False
 
     def test_start_streaming_signature_and_return_structure(self):
         """场景 1: start_streaming 函数签名与返回值结构"""
         import inspect
+
         import src.broadcast_director.streamer as streamer_mod
 
         sig = inspect.signature(streamer_mod.start_streaming)
         params = list(sig.parameters.keys())
-        assert params == ['first_clip_id', 'bundles_dir', 'active', 'request_id']
+        assert params[:4] == ['first_clip_id', 'bundles_dir', 'active', 'request_id']
 
         # 验证返回值结构（类型提示）
         assert sig.return_annotation == 'dict[str, Any]'
@@ -254,6 +256,7 @@ class TestStreamingPipe:
     def test_stop_streaming_signature_and_return_structure(self):
         """场景 2: stop_streaming 函数签名与返回值结构"""
         import inspect
+
         import src.broadcast_director.streamer as streamer_mod
 
         sig = inspect.signature(streamer_mod.stop_streaming)
@@ -270,8 +273,9 @@ class TestStreamingPipe:
             _RUNTIME.streaming = True
             _RUNTIME.manual_stop = False
 
-        import src.broadcast_director.streamer as streamer_mod
         from unittest.mock import Mock, patch
+
+        import src.broadcast_director.streamer as streamer_mod
 
         # 创建 mock director
         mock_director = Mock()
@@ -301,18 +305,20 @@ class TestStreamingPipe:
             # 关键：current_clip 保留
             with _RUNTIME.lock:
                 assert _RUNTIME.current_clip == "v-test-main-001"
-            # 关键：manual_stop 为 False（不阻断调度器）
+            # 关键：manual_stop 为 False（不阻断调度器），但管道已标记为用户关闭
             with _RUNTIME.lock:
                 assert _RUNTIME.manual_stop is False
+                assert _RUNTIME.user_stopped is True
 
         finally:
             streamer_mod._DIRECTOR = original_director
 
     def test_restart_streaming_uses_current_clip(self):
         """场景 3: 重新开始推流时使用 _RUNTIME.current_clip"""
-        import src.broadcast_director.streamer as streamer_mod
-        from unittest.mock import Mock, patch
         from pathlib import Path
+        from unittest.mock import Mock, patch
+
+        import src.broadcast_director.streamer as streamer_mod
 
         mock_director = Mock()
         mock_director.dual_buffer = True
@@ -344,28 +350,41 @@ class TestStreamingPipe:
                 "bundle_version": "v-test-bundle",
                 "extra": {"bundle_versions": ["v-test-bundle"]}
             }
+            mock_director.load_video_and_seek = Mock(return_value=Mock(accepted=True, detail="ok"))
+            streamer_mod.set_obs_pipe_enabled(False)
 
-            with patch('src.broadcast_director.streamer._clip_path', return_value=Path("/fake/main-002.mp4")):
-                with patch('src.broadcast_director.streamer._obs_streaming', side_effect=[False, True]):
-                    with patch('src.broadcast_director.streamer._start_streaming', return_value=True):
-                        with patch('src.broadcast_director.streamer._wait_streaming', return_value=True):
-                            result = streamer_mod.start_streaming(
-                                None, bundles_dir, active, "req-restart"
-                            )
+            with (
+                patch("src.broadcast_director.streamer._require_stream_service", return_value="rtmp://live/app"),
+                patch(
+                    "src.broadcast_director.streamer._WRITE",
+                    Mock(call=Mock(return_value=Mock(accepted=True, detail="ok"))),
+                ),
+                patch("src.broadcast_director.streamer._clip_path", return_value=Path("/fake/main-002.mp4")),
+                patch("src.broadcast_director.streamer._obs_streaming", side_effect=[False, True]),
+                patch("src.broadcast_director.streamer._start_streaming", return_value=True),
+                patch("src.broadcast_director.streamer._wait_streaming", return_value=True),
+            ):
+                no_video = streamer_mod.start_streaming(
+                    None, bundles_dir, active, "req-empty"
+                )
+                assert no_video["accepted"] is False
+                assert no_video["status_code"] == 422
+                result = streamer_mod.start_streaming(
+                    "v-test-main-002", bundles_dir, active, "req-restart"
+                )
 
-            # 验证调用了 switch_clip 加载 current_clip
-            # 这里主要验证函数可被调用且不报错
-            assert result is not None
+            assert result["accepted"] is True
+            assert result["obs_pipe_state"] == "OBS_STREAMING"
 
         finally:
             streamer_mod._DIRECTOR = original_director
 
     def test_switch_bundle_works_while_streaming(self):
         """场景 4: 推流中切 bundle（switch_bundle 内部处理 ending+opening+music）"""
-        import src.broadcast_director.streamer as streamer_mod
-        import src.broadcast_director.bundle_importer as importer_mod
-        from unittest.mock import Mock, patch
         from pathlib import Path
+        from unittest.mock import Mock, patch
+
+        import src.broadcast_director.streamer as streamer_mod
 
         mock_director = Mock()
         mock_director.dual_buffer = True
@@ -380,14 +399,16 @@ class TestStreamingPipe:
             "requestStatus": {"result": 100},
             "responseData": {"mediaState": "OBS_MEDIA_STATE_PLAYING", "mediaCursor": 100}
         })
+        mock_director.set_audio_volume = Mock(return_value=Mock(accepted=True, detail="ok"))
+        mock_director.load_and_play_audio = Mock(return_value=Mock(accepted=True, detail="ok"))
         mock_director.reset_dissolve = Mock(return_value=Mock(accepted=True, detail="ok"))
         mock_director._keep_below = Mock(return_value=Mock(accepted=True, detail="ok"))
-        mock_director._crossfade_audio = Mock(return_value=True)
         mock_director.prepare = Mock(return_value=Mock(accepted=True, detail="ok"))
         mock_director.switch = Mock(return_value=Mock(accepted=True, detail="A/B switch"))
         mock_director.standby = Mock(return_value=1)
 
         # 模拟推流中
+        streamer_mod.set_obs_pipe_enabled(True)
         with _RUNTIME.lock:
             _RUNTIME.streaming = True
             _RUNTIME.current_clip = "v-old-main-001"
@@ -418,8 +439,9 @@ class TestStreamingPipe:
 
     def test_force_next_injects_play_clip_action(self):
         """场景 5: force_next 通过 machine.on_action 注入 play_clip action"""
-        from src.broadcast_director.bundle_playback_state import BundlePlaybackState, BundleManifest, ScheduleAction
         from pathlib import Path
+
+        from src.broadcast_director.bundle_playback_state import BundleManifest, BundlePlaybackState, ScheduleAction
 
         # 创建一个 mock machine（需要 opening/music/ending/main）
         manifest = BundleManifest(
@@ -436,7 +458,8 @@ class TestStreamingPipe:
         )
 
         bundles_dir = Path("/fake/bundles")
-        active_getter = lambda: {"bundle_version": "v-test"}
+        def active_getter():
+            return {"bundle_version": "v-test"}
 
         actions_captured = []
         def on_action(action):
@@ -463,3 +486,27 @@ class TestStreamingPipe:
         assert len(actions_captured) == 1
         assert actions_captured[0].type == "play_clip"
         assert actions_captured[0].clip_id == "main-001"
+
+    def test_user_stopped_prevents_supervisor_restart(self):
+        """用户关闭管道后 supervise 不重启；清标志后守护恢复。"""
+        import src.broadcast_director.streamer as streamer_mod
+
+        streamer_mod.set_obs_pipe_enabled(True)
+        with _RUNTIME.lock:
+            _RUNTIME.manual_stop = False
+            _RUNTIME.user_stopped = True
+            _RUNTIME.last_clip_id = "c1"
+            _RUNTIME.restart_count = 0
+
+        with (
+            patch.object(streamer_mod, "mode", return_value=streamer_mod.LIVE),
+            patch.object(streamer_mod, "_obs_streaming", return_value=False),
+            patch.object(streamer_mod, "play") as play_mock,
+        ):
+            streamer_mod.supervise(Path("/fake/bundles"), lambda: {"bundle_version": "v-test"})
+            play_mock.assert_not_called()
+
+            with _RUNTIME.lock:
+                _RUNTIME.user_stopped = False
+            streamer_mod.supervise(Path("/fake/bundles"), lambda: {"bundle_version": "v-test"})
+            play_mock.assert_called_once()

@@ -11,9 +11,8 @@
 3. 固定序列 - 预设的 bundle 切换顺序
 """
 
+
 import pytest
-from unittest.mock import Mock, patch, MagicMock
-from pathlib import Path
 
 
 class TestColdSceneStrategy:
@@ -152,4 +151,4 @@ class TestColdSceneStrategyEdgeCases:
         scene_config = {
             "cold_scene_strategy": "disabled"
         }
-        # 不自动切换，等待人工干预
+        assert scene_config["cold_scene_strategy"] == "disabled"

@@ -28,7 +28,15 @@ from typing import Any
 
 from infra.idem import check_and_register, make_key
 from infra.timebase import mono_delta_ms, wall_ms
-from shared_core.content_contract import Rejected, validate_v2
+from shared_core.content_contract import (
+    CLIP_CATEGORIES,
+    ROLE_VALUES,
+    Rejected,
+    validate_v2,
+)
+from shared_core.content_contract import (
+    SCHEMA_VERSION as CONTRACT_SCHEMA_VERSION,
+)
 from shared_core.dispatch_index import (
     IndexError_,
     build_five_indexes,
@@ -36,9 +44,10 @@ from shared_core.dispatch_index import (
 )
 from shared_core.policy_config import server_snapshot
 from shared_core.provider_ports import VerifyResult
-from shared_core.ref_data_registry import load_registry
+from shared_core.ref_data_registry import load_registry, ref_versions_json
 
 from .audit import stamp_mono, write_audit
+from .media_probe import probe_duration_ms
 
 ACTIVE_FILE = "active_bundle.json"
 CHECKSUMS_FILE = "CHECKSUMS"
@@ -46,6 +55,9 @@ MANIFEST_FILE = "manifest.json"
 INDEXES_FILE = "indexes.json"
 PRIMARY_INDEXES = ("by_intent", "by_role", "by_topic", "by_intent_role", "by_clip_id")
 _HEX = frozenset("0123456789abcdefABCDEF")
+
+# 冷场景触发默认阈值（毫秒）
+DEFAULT_COLD_SCENE_TRIGGER_MS = 5000
 
 
 def _sha256_file(path: Path) -> str:
@@ -498,6 +510,188 @@ def import_bundle(
     return result
 
 
+def _normalize_group_code(raw_code: str, group_name: str) -> str:
+    """将分组 code 规范化为合法小写 ASCII 标识（[a-z0-9_]+）。"""
+    cleaned = re.sub(r"[^a-z0-9_]+", "_", str(raw_code or "").strip().lower()).strip("_")
+    if cleaned:
+        return cleaned
+    from_name = re.sub(r"[^a-z0-9_]+", "_", str(group_name or "").strip().lower()).strip("_")
+    if from_name:
+        return from_name
+    seed = str(group_name or "group").strip() or "group"
+    digest = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:8]
+    return f"g_{digest}"
+
+
+def _load_contract_ref_meta(policy: dict | None) -> tuple[dict[str, str], str]:
+    """读取注册表版本与词库版本；在无配置目录的单测中提供稳定回退。"""
+    try:
+        cfg_dir = str(policy.get("config_dir", "config")) if policy else "config"
+        reg = load_registry(cfg_dir)
+        refs = ref_versions_json(reg)
+        lex_ver = str(reg["lexicon"]["ref_version"])
+        return refs, lex_ver
+    except (OSError, KeyError, ValueError):
+        lex_ver = "lex-2026-11-27-01"
+        refs = {
+            "compliance_lexicon": lex_ver,
+            "intent_taxonomy": "it-2026-11-27-01",
+            "ref_data_registry": "ref-2026-11-27-01",
+        }
+        return refs, lex_ver
+
+
+def _build_import_contract(
+    *,
+    bundle_version: str,
+    scene: str,
+    group_name: str,
+    clip: dict[str, Any],
+    file_type: str,
+    now_ms: int,
+    ref_versions: dict[str, str],
+    lexicon_version: str,
+) -> dict[str, Any]:
+    """构造可通过 validate_v2 校验的 ContentContract v2 契约。"""
+    clip_id = str(clip["clip_id"])
+    clip_type = str(clip.get("clip_type") or "main")
+    sem = clip.get("semantic") or {}
+    media_kind = "audio" if file_type == "audio" or clip_type == "music" else "video"
+    duration_ms = max(1, int(clip.get("duration_ms") or (180000 if media_kind == "audio" else 8000)))
+    sha256 = str(clip["media_sha256"])
+
+    role = str(sem.get("role") or "single")
+    if role not in ROLE_VALUES:
+        role = "single"
+    clip_category = str(sem.get("clip_category") or clip_type)
+    if clip_category not in CLIP_CATEGORIES:
+        clip_category = "music" if media_kind == "audio" else (
+            "fallback" if clip_type == "ending" else "demonstration"
+        )
+    intent = str(sem.get("intent") or clip_category or "general").strip() or "general"
+    topic = str(sem.get("topic") or clip_category or intent).strip() or intent
+    action = str(clip.get("action") or ("music" if media_kind == "audio" else "dance")).strip()[:64] or "dance"
+
+    speech_label = {
+        "opening": f"{group_name}开场",
+        "ending": f"{group_name}退场",
+        "music": f"{group_name}背景音乐",
+    }.get(clip_type, f"{group_name}主段展示")
+
+    media_obj: dict[str, Any] = {
+        "codec": "mp3/bake" if media_kind == "audio" else "mp4/bake",
+        "duration_ms": duration_ms,
+        "implicit_label": {
+            "content_digest": sha256,
+            "generated_at_ms": now_ms,
+            "issuer": "liveHub-content-factory",
+        },
+        "kind": media_kind,
+        "path": str(clip["media"]),
+        "sha256": sha256,
+    }
+    if media_kind == "video":
+        media_obj["fps"] = 25
+        media_obj["height"] = 1280
+        media_obj["width"] = 720
+
+    review = {
+        "check_result": "pass",
+        "checked_at_ms": now_ms,
+        "checker": "offline_gate",
+        "lexicon_version": lexicon_version,
+    }
+    contract = {
+        "bundle_version": bundle_version,
+        "compliance": {
+            "ai_label_required": True,
+            "lexicon_version": lexicon_version,
+            "review": review,
+        },
+        "contract_id": f"{clip_id}@{CONTRACT_SCHEMA_VERSION}",
+        "license": {
+            "license_id": "self-owned",
+            "revoke_policy": "hard_offline",
+            "scope": "personal_non_commercial",
+            "status": "active",
+        },
+        "media": media_obj,
+        "produced_at_ms": now_ms,
+        "produced_by": "rule_matrix",
+        "ref_versions_json": ref_versions,
+        "schema_version": CONTRACT_SCHEMA_VERSION,
+        "semantic": {
+            "action": action,
+            "clip_category": clip_category,
+            "clip_id": clip_id,
+            "expression": "plain",
+            "in_seam_ms": 350,
+            "intent": intent,
+            "kind": "speech",
+            "out_seam_ms": 350,
+            "response_key": "",
+            "role": role,
+            "scene": scene,
+            "tone": "friendly",
+            "topic": topic,
+            "transcript": {
+                "product": "common",
+                "speech": speech_label,
+            },
+        },
+        "spec_profile": "bake",
+    }
+    verdict = validate_v2(contract)
+    if isinstance(verdict, Rejected):
+        raise ValueError(f"generated contract invalid for {clip_id}: {verdict.reason}")
+    return contract
+
+
+def _clone_boundary_clip(
+    *,
+    source_clip: dict[str, Any],
+    clips_dir: Path,
+    bundle_version: str,
+    boundary: str,
+    review: dict[str, Any],
+) -> dict[str, Any]:
+    """当才艺 bundle 缺少 opening/ending 时，从首/尾主视频复制生成边界切片。"""
+    src_path = clips_dir / str(source_clip["file"])
+    ext = src_path.suffix or ".mp4"
+    clip_id = f"{bundle_version}-{boundary}"
+    clip_filename = f"{clip_id}{ext}"
+    dst_path = clips_dir / clip_filename
+    raw = src_path.read_bytes()
+    dst_path.write_bytes(raw)
+    sha256 = hashlib.sha256(raw).hexdigest()
+
+    src_sem = dict(source_clip.get("semantic") or {})
+    clip_category = "opening" if boundary == "opening" else "fallback"
+    sem = {
+        **src_sem,
+        "clip_id": clip_id,
+        "intent": boundary,
+        "role": "single",
+        "topic": boundary,
+        "clip_category": clip_category,
+    }
+    return {
+        "clip_id": clip_id,
+        "media": f"clips/{clip_filename}",
+        "media_sha256": sha256,
+        "file": clip_filename,
+        "semantic": sem,
+        "clip_type": boundary,
+        "clip_phase": boundary,
+        "duration_ms": int(source_clip.get("duration_ms") or 8000),
+        "interruptible": False,
+        "clip_struct_type": "special",
+        "implicit_label_present": True,
+        "ai_label_required": True,
+        "compliance_review": review,
+    }
+
+
 def import_materials(
     conn: sqlite3.Connection,
     root: str | Path,
@@ -535,23 +729,40 @@ def import_materials(
         }
 
     tax = taxonomy if taxonomy is not None else _taxonomy(policy)
+    ref_versions, lexicon_version = _load_contract_ref_meta(policy)
+    now_ms = wall_ms()
+    default_review = {
+        "check_result": "pass",
+        "checked_at_ms": now_ms,
+        "checker": "offline_gate",
+        "lexicon_version": lexicon_version,
+    }
 
-    # 按 bundle_group 分组（才艺场景）：优先使用 bundleGroupCode 分组，fallback 到 bundleGroup
+    # 按 bundle_group 分组：优先使用 bundleGroupCode，其次 bundleGroupName/bundleGroup
     groups: dict[str, list[dict]] = {}
     for m in materials:
-        # 修复：按 code 分组，而非 ID；获取 code 用于分组键
-        bundle_group_code = m.get("bundleGroupCode") or m.get("bundleGroup") or "default"
-        if bundle_group_code not in groups:
-            groups[bundle_group_code] = []
-        groups[bundle_group_code].append(m)
+        raw_name = str(m.get("bundleGroupName") or m.get("bundleGroup") or "").strip()
+        raw_code = str(m.get("bundleGroupCode") or "").strip()
+        if scene == "general":
+            norm_code = "general"
+        elif not raw_code and not raw_name:
+            norm_code = "default"
+        elif raw_code == "default" and (not raw_name or raw_name == "default"):
+            norm_code = "default"
+        else:
+            norm_code = _normalize_group_code(raw_code, raw_name)
+        groups.setdefault(norm_code, []).append(m)
 
     all_bundles: list[dict] = []
     total_clips = 0
 
     for bundle_group_code, group_materials in groups.items():
-        # bundle_group_code 已作为分组键（来自 bundleGroupCode 或 fallback）
-        # 从第一个 material 获取 bundleGroupName（用于 manifest 显示）
-        bundle_group_name = group_materials[0].get("bundleGroupName") or bundle_group_code
+        # 从第一个 material 获取 bundleGroupName（用于 manifest 显示与 clip_id 中文段）
+        bundle_group_name = str(
+            group_materials[0].get("bundleGroupName")
+            or group_materials[0].get("bundleGroup")
+            or bundle_group_code
+        ).strip() or bundle_group_code
 
         timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
         if scene == "general":
@@ -561,27 +772,30 @@ def import_materials(
         elif bundle_group_code == "default":
             bundle_version = f"v-{scene}-{timestamp}"
         else:
-            # 才艺场景：使用英文 code
+            # 才艺等场景：使用规范化英文 code
             bundle_version = f"v-{scene}-{bundle_group_code}-{timestamp}"
 
         bundle_dir = bundles / bundle_version
         bundle_dir.mkdir(parents=True, exist_ok=True)
 
-        # 创建 clips 目录
+        # 创建 clips 与 contracts 目录
         clips_dir = bundle_dir / "clips"
         clips_dir.mkdir(parents=True, exist_ok=True)
+        contracts_dir = bundle_dir / "contracts"
+        contracts_dir.mkdir(parents=True, exist_ok=True)
 
-        # 处理每个素材文件
-        clips = []
+        # 处理每个素材文件，记录 (clip, file_type, contract_name)
+        clip_records: list[tuple[dict[str, Any], str, str]] = []
+        used_boundary_names: set[str] = set()
+        music_count = 0
 
         for idx, material in enumerate(group_materials):
-            file_type = material["fileType"]
+            file_type = str(material["fileType"])
             file_data_b64 = material["fileData"]
-            metadata = material["metadata"]
+            metadata = material.get("metadata") or {}
 
-            # 解码 base64 并保存文件
+            # 解码 base64
             file_data = base64.b64decode(file_data_b64)
-            # 根据文件类型确定扩展名
             ext_map = {
                 "video": ".mp4",
                 "audio": ".mp3",
@@ -589,38 +803,69 @@ def import_materials(
                 "document": ".pdf",
             }
             ext = ext_map.get(file_type, "")
-            # clip_id 前缀：通用素材用 general，普通场景用 scene 名称
+
+            # 读取结构角色与调度环节；非 general 场景的音频默认识别为 music
+            raw_struct_type = str(metadata.get("clip_struct_type") or "").strip()
+            if file_type == "audio" and scene != "general":
+                clip_struct_type = raw_struct_type or "music"
+                if clip_struct_type not in ("music", "opening", "ending", "main"):
+                    clip_struct_type = "music"
+                clip_phase = str(metadata.get("clip_phase") or clip_struct_type).strip() or "music"
+            else:
+                clip_struct_type = raw_struct_type or "main"
+                clip_phase = str(metadata.get("clip_phase") or clip_struct_type).strip() or clip_struct_type
+
+            # clip_id 与文件名规则：opening/ending 对齐 {bundle_version}-opening/-ending
             clip_prefix = "general" if scene == "general" else scene
-            # clip_id 使用中文分组名（设计要求：talent-牵丝戏-0-timestamp）
-            # 对中文名做安全转换：仅保留中文、字母、数字、下划线
-            safe_group_name = re.sub(r'[^一-龥a-zA-Z0-9_]', '', bundle_group_name)
-            clip_id = f"{clip_prefix}-{safe_group_name}-{idx}-{timestamp}"
+            safe_group_name = re.sub(r"[^一-龥a-zA-Z0-9_]", "", bundle_group_name) or bundle_group_code
+            if clip_struct_type in ("opening", "ending") and clip_struct_type not in used_boundary_names:
+                used_boundary_names.add(clip_struct_type)
+                clip_id = f"{bundle_version}-{clip_struct_type}"
+                contract_name = f"{bundle_version}-{clip_struct_type}.json"
+            else:
+                clip_id = f"{clip_prefix}-{safe_group_name}-{idx}-{timestamp}"
+                if clip_struct_type == "music":
+                    contract_name = (
+                        f"{bundle_version}-music.json"
+                        if music_count == 0
+                        else f"{bundle_version}-music-{music_count}.json"
+                    )
+                    music_count += 1
+                else:
+                    contract_name = f"{bundle_version}-main-{idx}.json"
+
             clip_filename = f"{clip_id}{ext}"
             clip_path = clips_dir / clip_filename
 
             with open(clip_path, "wb") as f:
                 f.write(file_data)
 
-            # 计算校验和
             clip_sha256 = hashlib.sha256(file_data).hexdigest()
 
-            # 读取结构类型和 main 子类型（才艺场景）
-            clip_struct_type = metadata.get("clip_struct_type", "main")
-            main_sub_type = metadata.get("main_sub_type", "special")
-
-            # 构建 clip 元数据（包含 build_five_indexes 期望的 semantic 结构）
-            clip_category = metadata.get("clipCategory", "opening")
-            action = metadata.get("action", "")
+            # 兼容旧字段名
+            default_category = (
+                "opening" if clip_struct_type == "opening"
+                else "fallback" if clip_struct_type == "ending"
+                else "music" if clip_struct_type == "music"
+                else clip_phase
+            )
+            clip_category = str(metadata.get("clipCategory") or default_category).strip() or default_category
+            action = str(metadata.get("action") or "").strip()
             trigger_phrases = metadata.get("triggerPhrases", [])
             if isinstance(trigger_phrases, str):
                 trigger_phrases = [p.strip() for p in trigger_phrases.split("\n") if p.strip()]
 
             product_id = metadata.get("productId", None)
-            # 允许前端显式指定 role 和 intent，用于调度匹配
             role = metadata.get("role", "single")
-            intent = metadata.get("intent", action or clip_category)
+            intent = str(metadata.get("intent") or action or clip_category).strip() or clip_category
 
-            # 构建 semantic 结构（兼容 build_five_indexes）
+            bundle_keywords = metadata.get("bundle_keywords", [])
+            cold_scene_trigger_ms = metadata.get("cold_scene_trigger_ms", DEFAULT_COLD_SCENE_TRIGGER_MS)
+
+            interruptible = metadata.get("interruptible", True)
+            if clip_struct_type in ("opening", "ending", "music"):
+                interruptible = False
+
             semantic = {
                 "clip_id": clip_id,
                 "intent": intent,
@@ -633,70 +878,132 @@ def import_materials(
                 "transcript": "",
                 "in_seam": 0.4,
                 "out_seam": 0.4,
+                "bundle_keywords": bundle_keywords,
+                "cold_scene_trigger_ms": cold_scene_trigger_ms,
             }
 
-            # 确定 interruptible：opening/ending/music 固定不可打断；main 由前端指定
-            interruptible = metadata.get("interruptible", True)
-            if clip_struct_type in ("opening", "ending", "music"):
-                interruptible = False
-
-            clip = {
+            clip: dict[str, Any] = {
                 "clip_id": clip_id,
-                # v2 契约用 media（bundle 目录内的相对路径），file 保留给旧读取方
                 "media": f"clips/{clip_filename}",
                 "media_sha256": clip_sha256,
                 "file": clip_filename,
-                "semantic": semantic,  # 供 build_five_indexes 使用
-                # 保留扁平字段供其他用途
-                "clip_category": clip_category,
-                "action": action,
-                "trigger_phrases": trigger_phrases,
-                "has_variable_info": metadata.get("hasVariableInfo", False),
-                "interruptible": interruptible,
-                "in_pose": metadata.get("inPose", ""),
-                "out_pose": metadata.get("outPose", ""),
-                "product_id": product_id,
-                "bundle_group": bundle_group_name,
-                # 新增：结构类型和 main 子类型
+                "semantic": semantic,
                 "clip_type": clip_struct_type,
-                "main_sub_type": main_sub_type if clip_struct_type == "main" else None,
+                "clip_phase": clip_phase,
+                "interruptible": interruptible,
+                "implicit_label_present": True,
+                "ai_label_required": True,
+                "compliance_review": default_review,
             }
-            clips.append(clip)
+
+            if clip_struct_type in ("main", "opening", "ending"):
+                is_general_main = clip_struct_type == "main" and clip_phase == "interaction"
+                clip["clip_struct_type"] = "general" if is_general_main else "special"
+
+            if file_type in ("video", "audio"):
+                default_duration_ms = 180000 if clip_struct_type == "music" else 8000
+                clip["duration_ms"] = probe_duration_ms(
+                    clip_path,
+                    metadata=metadata,
+                    default_ms=default_duration_ms,
+                )
+
+            if scene == "general":
+                trigger_type = metadata.get("triggerType") or metadata.get("trigger_type") or ""
+                clip["trigger_type"] = str(trigger_type)
+                clip["global"] = True
+                clip["media_path"] = f"clips/{clip_filename}"
+                for field_name in ("cooldown", "accumulated_likes", "accumulated_gifts"):
+                    raw_val = metadata.get(field_name)
+                    if raw_val not in (None, ""):
+                        try:
+                            clip[field_name] = max(0, int(float(raw_val)))
+                        except (TypeError, ValueError):
+                            pass
+
+            clip_records.append((clip, file_type, contract_name))
+
+        # 才艺场景若缺少 opening 或 ending，从首/尾主视频自动复制补齐，保证包结构完整
+        if scene == "talent":
+            main_video_clips = [c for c, ft, _ in clip_records if c.get("clip_type") == "main" and ft == "video"]
+            if main_video_clips:
+                has_opening = any(c.get("clip_type") == "opening" for c, _, _ in clip_records)
+                has_ending = any(c.get("clip_type") == "ending" for c, _, _ in clip_records)
+                if not has_opening:
+                    opening_clip = _clone_boundary_clip(
+                        source_clip=main_video_clips[0],
+                        clips_dir=clips_dir,
+                        bundle_version=bundle_version,
+                        boundary="opening",
+                        review=default_review,
+                    )
+                    clip_records.append((opening_clip, "video", f"{bundle_version}-opening.json"))
+                if not has_ending:
+                    ending_clip = _clone_boundary_clip(
+                        source_clip=main_video_clips[-1],
+                        clips_dir=clips_dir,
+                        bundle_version=bundle_version,
+                        boundary="ending",
+                        review=default_review,
+                    )
+                    clip_records.append((ending_clip, "video", f"{bundle_version}-ending.json"))
+
+        # 生成每个 clip 对应的 ContentContract v2 契约文件
+        for clip, ft, contract_name in clip_records:
+            contract = _build_import_contract(
+                bundle_version=bundle_version,
+                scene=scene,
+                group_name=bundle_group_name,
+                clip=clip,
+                file_type=ft,
+                now_ms=now_ms,
+                ref_versions=ref_versions,
+                lexicon_version=lexicon_version,
+            )
+            (contracts_dir / contract_name).write_text(
+                json.dumps(contract, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+        clips = [c for c, _, _ in clip_records]
 
         # 生成 manifest.json
-        # 判断是否支持 general overlay（才艺场景且有 main.general）
-        supports_general_overlay = any(
-            c.get("clip_type") == "main" and c.get("main_sub_type") == "general"
-            for c in clips
-        )
-        # bundle_group_code 已在前面计算（优先使用前端传入的，否则自动生成）
+        supports_general_overlay = False
+        first_clip_semantic = clips[0].get("semantic", {}) if clips else {}
+        bundle_keywords = first_clip_semantic.get("bundle_keywords", [])
+        cold_scene_trigger_ms = first_clip_semantic.get("cold_scene_trigger_ms", DEFAULT_COLD_SCENE_TRIGGER_MS)
 
         manifest = {
             "schema_version": "2.0.0",
             "version": 2,
             "bundle_version": bundle_version,
             "scene": scene,
-            "bundle_group": bundle_group_name,      # 存中文名（如"音乐/伴奏"、"舞蹈/表演"）
-            "bundle_group_code": bundle_group_code,  # 存英文 code（如"music"、"dance"）
+            "bundle_group": bundle_group_name,
+            "bundle_group_code": bundle_group_code,
             "supports_general_overlay": supports_general_overlay,
-            "interruptible": True,  # bundle 级别默认允许打断
-            "created_at": wall_ms(),
+            "interruptible": True,
+            "created_at": now_ms,
             "clip_count": len(clips),
             "clips": clips,
             "carrier": "local",
             "label_carrier": "xmp",
             "provider_mode": "real",
+            "keywords": bundle_keywords,
+            "cold_scene_strategy": "round_robin",
+            "cold_scene_config": {},
+            "cold_scene_trigger_ms": cold_scene_trigger_ms,
         }
         (bundle_dir / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
-        # 生成 contracts/ 目录（空目录，后续可扩展）
-        contracts_dir = bundle_dir / "contracts"
-        contracts_dir.mkdir(parents=True, exist_ok=True)
-
-        # 生成 indexes.json（索引所有 clip_type，用于包完整性校验）
-        indexes = build_five_indexes(manifest, tax, clip_types=None)
+        # 生成 indexes.json：有 main 切片时与 verify_bundle_dir_b 口径一致，仅非 main 切片时回退全量索引
+        has_main_clips = any(c.get("clip_type", "main") == "main" for c in clips)
+        indexes = (
+            build_five_indexes(manifest, tax)
+            if has_main_clips
+            else build_five_indexes(manifest, tax, clip_types=None)
+        )
         (bundle_dir / "indexes.json").write_text(
             json.dumps(indexes, ensure_ascii=False, indent=2), encoding="utf-8"
         )

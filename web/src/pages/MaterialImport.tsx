@@ -12,6 +12,9 @@ import { MetadataForm } from '../components/MetadataForm';
 import { Card, ErrorText } from '../components/ui';
 import { parseTriggerPhrases, TALENT_BUNDLE_GROUPS } from './materialImportConfig';
 
+// 冷场景触发默认阈值（毫秒）
+const DEFAULT_COLD_SCENE_TRIGGER_MS = 5000;
+
 /** 向导步骤 */
 type WizardStep =
   | 'scene'
@@ -26,6 +29,11 @@ interface ImportResult {
   clips?: Array<{ clipId: string; clipCategory?: string; action?: string; fileName: string }>;
 }
 
+/** 从文件名提取去扩展名后的默认曲目/分组名 */
+function extractDefaultGroupName(fileName: string): string {
+  return fileName.replace(/\.[^/.]+$/, '').trim();
+}
+
 export function MaterialImport({ onAssetsChanged }: { onAssetsChanged?: () => void }) {
   const [scenes, setScenes] = useState<SceneImportConfig[]>([]);
   const [selectedScene, setSelectedScene] = useState<SceneImportConfig | null>(null);
@@ -36,6 +44,9 @@ export function MaterialImport({ onAssetsChanged }: { onAssetsChanged?: () => vo
   const [error, setError] = useState('');
   const [result, setResult] = useState<ImportResult | null>(null);
   const [applyToAll, setApplyToAll] = useState(true);
+  const [bundleGroupName, setBundleGroupName] = useState('');
+  const [bundleKeywords, setBundleKeywords] = useState('');
+  const [coldSceneTriggerMs, setColdSceneTriggerMs] = useState<number | ''>('');
 
   /** 加载场景配置 */
   useEffect(() => {
@@ -56,6 +67,9 @@ export function MaterialImport({ onAssetsChanged }: { onAssetsChanged?: () => vo
     setSelectedScene(scene);
     setFiles([]);
     setBatchMetadata({});
+    setBundleGroupName('');
+    setBundleKeywords('');
+    setColdSceneTriggerMs('');
     setApplyToAll(true);
     setStep('files');
     setError('');
@@ -64,12 +78,33 @@ export function MaterialImport({ onAssetsChanged }: { onAssetsChanged?: () => vo
 
   /** 处理文件上传完成 */
   const handleFilesChange = useCallback((newFiles: MaterialFile[]) => {
-    setFiles(newFiles);
-    // 初始化 batchMetadata 为第一个文件的默认值
-    if (newFiles.length > 0 && Object.keys(batchMetadata).length === 0) {
-      setBatchMetadata(newFiles[0].metadata);
+    const normalizedFiles = newFiles.map((f) => {
+      if (selectedScene?.key === 'talent' && f.type === 'audio') {
+        return {
+          ...f,
+          metadata: {
+            clip_struct_type: 'music',
+            clip_phase: 'music',
+            clipCategory: 'music',
+            ...f.metadata,
+          },
+        };
+      }
+      return f;
+    });
+    setFiles(normalizedFiles);
+    // 才艺场景：若尚未填写节目/曲目名称，自动从首个音频文件名提取
+    if (selectedScene?.key === 'talent' && !bundleGroupName.trim()) {
+      const firstAudio = normalizedFiles.find((f) => f.type === 'audio');
+      if (firstAudio) {
+        setBundleGroupName(extractDefaultGroupName(firstAudio.name));
+      }
     }
-  }, [batchMetadata]);
+    // 初始化 batchMetadata 为第一个文件的默认值
+    if (normalizedFiles.length > 0 && Object.keys(batchMetadata).length === 0) {
+      setBatchMetadata(normalizedFiles[0].metadata);
+    }
+  }, [batchMetadata, bundleGroupName, selectedScene]);
 
   /** 处理单文件元数据变更 */
   const handleFileMetadataChange = useCallback((fileId: string, metadata: MaterialMetadata) => {
@@ -78,11 +113,11 @@ export function MaterialImport({ onAssetsChanged }: { onAssetsChanged?: () => vo
     );
   }, []);
 
-  /** 计算当前应显示/编辑的文件列表（才艺场景仅视频） */
-  const displayFiles = useMemo(() => {
+  /** 需要手动填写元数据的文件列表（才艺场景音频自动识别为 music，不强制手填视频字段） */
+  const editableFiles = useMemo(() => {
     if (!selectedScene) return files;
     if (selectedScene.videoOnlyMetadata) {
-      return files.filter(f => f.type === 'video');
+      return files.filter(f => f.type !== 'audio');
     }
     return files;
   }, [selectedScene, files]);
@@ -94,54 +129,43 @@ export function MaterialImport({ onAssetsChanged }: { onAssetsChanged?: () => vo
       case 'files':
         return files.length > 0 && files.every((f) => !f.error);
       case 'metadata': {
-        // 列表模式（supportsBatchApply=false）：校验 displayFiles 中每个文件的必填字段
-        // displayFiles 已按场景规则过滤（才艺仅视频、通用素材仅视频等）
+        // 才艺场景：校验 Bundle 级曲目名、关键词与冷场景阈值
+        if (selectedScene.key === 'talent') {
+          if (!bundleGroupName.trim()) return false;
+          const keywords = bundleKeywords.split(/[,，]/).map(k => k.trim()).filter(k => k.length > 0);
+          if (keywords.length === 0) return false;
+          if (coldSceneTriggerMs !== '' && coldSceneTriggerMs < 1000) return false;
+        }
+        // 列表模式（supportsBatchApply=false）：校验 editableFiles 中每个文件的必填字段
         if (!selectedScene.supportsBatchApply) {
-          return displayFiles.every((file) => {
+          return editableFiles.every((file) => {
             const requiredFields = selectedScene.metadataFields.filter((f) => f.required);
-            // 基础必填字段校验
-            const baseValid = requiredFields.every((field) => {
+            return requiredFields.every((field) => {
               const value = file.metadata[field.key];
               if (field.type === 'checkbox') return value === true;
               if (field.type === 'select' || field.type === 'text' || field.type === 'textarea')
-                return value && (Array.isArray(value) ? value.length > 0 : String(value).trim().length > 0);
+                return Boolean(value) && (Array.isArray(value) ? value.length > 0 : String(value).trim().length > 0);
               return false;
             });
-            if (!baseValid) return false;
-            // 条件必填：clip_struct_type 为 main 时，main_sub_type 必填
-            const clipStructType = file.metadata.clip_struct_type;
-            if (clipStructType === 'main') {
-              const mainSubType = file.metadata.main_sub_type;
-              if (!mainSubType || String(mainSubType).trim().length === 0) return false;
-            }
-            return true;
           });
         }
         // 批量模式：校验 batchMetadata 或第一个文件的 metadata
         const metadata = applyToAll ? batchMetadata : files[0]?.metadata;
         const requiredFields = selectedScene.metadataFields.filter((f) => f.required);
-        const baseValid = requiredFields.every((field) => {
-          const value = metadata[field.key];
+        return requiredFields.every((field) => {
+          const value = metadata?.[field.key];
           if (field.type === 'checkbox') return value === true;
           if (field.type === 'select' || field.type === 'text' || field.type === 'textarea')
-            return value && (Array.isArray(value) ? value.length > 0 : String(value).trim().length > 0);
+            return Boolean(value) && (Array.isArray(value) ? value.length > 0 : String(value).trim().length > 0);
           return false;
         });
-        if (!baseValid) return false;
-        // 条件必填：clip_struct_type 为 main 时，main_sub_type 必填
-        const clipStructType = metadata.clip_struct_type;
-        if (clipStructType === 'main') {
-          const mainSubType = metadata.main_sub_type;
-          if (!mainSubType || String(mainSubType).trim().length === 0) return false;
-        }
-        return true;
       }
       case 'confirm':
         return true;
       default:
         return false;
     }
-  }, [selectedScene, step, displayFiles, batchMetadata, applyToAll]);
+  }, [selectedScene, step, files, editableFiles, batchMetadata, applyToAll, bundleGroupName, bundleKeywords, coldSceneTriggerMs]);
 
   /** 下一步 */
   const goNext = useCallback(() => {
@@ -186,16 +210,33 @@ export function MaterialImport({ onAssetsChanged }: { onAssetsChanged?: () => vo
         ? (selectedScene as any).defaultTargetBundleGroup || 'general'
         : undefined;
 
-      // 自动分组：才艺场景使用预设分组 "牵丝戏" (code: qiansi_xi)
-      // 其他场景不分组，全部归为 default
-      const getAutoGroupInfo = (_file: MaterialFile) => {
+      // 分组信息：才艺场景按用户填写/音频提取的节目名称动态生成，不再硬编码牵丝戏
+      const getAutoGroupInfo = () => {
         if (isGeneralImport) {
           return { bundleGroup: importBundleGroup, bundleGroupCode: 'general', bundleGroupName: 'general' };
         }
         if (selectedScene.key === 'talent') {
-          // 使用预设的第一个分组：牵丝戏
-          const preset = TALENT_BUNDLE_GROUPS[0]; // { name: '牵丝戏', code: 'qiansi_xi' }
-          return { bundleGroup: preset.code, bundleGroupCode: preset.code, bundleGroupName: preset.name };
+          const audioFallback = files.find((f) => f.type === 'audio');
+          const resolvedName = (
+            bundleGroupName.trim()
+            || (audioFallback ? extractDefaultGroupName(audioFallback.name) : '')
+            || 'default'
+          );
+          const matchedPreset = TALENT_BUNDLE_GROUPS.find(
+            (g) => g.name === resolvedName || g.code === resolvedName
+          );
+          if (matchedPreset) {
+            return {
+              bundleGroup: matchedPreset.name,
+              bundleGroupCode: matchedPreset.code,
+              bundleGroupName: matchedPreset.name,
+            };
+          }
+          return {
+            bundleGroup: resolvedName,
+            bundleGroupCode: '',
+            bundleGroupName: resolvedName,
+          };
         }
         return { bundleGroup: 'default', bundleGroupCode: 'default', bundleGroupName: 'default' };
       };
@@ -204,23 +245,36 @@ export function MaterialImport({ onAssetsChanged }: { onAssetsChanged?: () => vo
       // 所有文件同属一个分组，保持原顺序
       const orderedFiles: MaterialFile[] = files;
 
+      // 解析 bundle 级关键词（支持中英文逗号分隔）
+      const parsedBundleKeywords = bundleKeywords
+        .split(/[,，]/)
+        .map(k => k.trim())
+        .filter(k => k.length > 0);
+
+      const { bundleGroup, bundleGroupCode, bundleGroupName: resolvedGroupName } = getAutoGroupInfo();
+
       const materials = await Promise.all(
         orderedFiles.map(async (file) => {
           const base64 = await fileToBase64(file.file);
           // 去掉 data:...;base64, 前缀
           const fileData = base64.split(',')[1] || base64;
-          // 通用素材（supportsBatchApply=false）始终使用每个文件自己的 metadata
-          const metadata = selectedScene.supportsBatchApply && applyToAll ? batchMetadata : file.metadata;
+          // 通用素材/才艺（supportsBatchApply=false）始终使用每个文件自己的 metadata
+          const baseMeta = selectedScene.supportsBatchApply && applyToAll ? batchMetadata : file.metadata;
+          const metadata = (selectedScene.key === 'talent' && file.type === 'audio')
+            ? { clip_struct_type: 'music', clip_phase: 'music', clipCategory: 'music', ...baseMeta }
+            : baseMeta;
           // 解析 triggerPhrases 字符串为数组（提交时才转换）
           const triggerPhrases = typeof metadata.triggerPhrases === 'string'
             ? parseTriggerPhrases(metadata.triggerPhrases)
             : (metadata.triggerPhrases || []);
 
-          // 自动获取分组信息（后端按 bundleGroupCode 分组）
-          const { bundleGroup, bundleGroupCode, bundleGroupName } = getAutoGroupInfo(file);
           const parsedMetadata = {
             ...metadata,
             triggerPhrases,
+            // Bundle 级关键词（所有文件共享）
+            bundle_keywords: parsedBundleKeywords,
+            // 冷场景触发阈值（毫秒），从 bundle 级状态读取，默认 5000ms
+            cold_scene_trigger_ms: (coldSceneTriggerMs !== '' ? coldSceneTriggerMs : DEFAULT_COLD_SCENE_TRIGGER_MS),
           };
           return {
             fileName: file.name,
@@ -229,8 +283,8 @@ export function MaterialImport({ onAssetsChanged }: { onAssetsChanged?: () => vo
             fileData,
             metadata: parsedMetadata,
             bundleGroup,
-            bundleGroupCode,
-            bundleGroupName,
+            bundleGroupCode: bundleGroupCode || undefined,
+            bundleGroupName: resolvedGroupName,
           };
         })
       );
@@ -257,6 +311,9 @@ export function MaterialImport({ onAssetsChanged }: { onAssetsChanged?: () => vo
         // 重置表单
         setFiles([]);
         setBatchMetadata({});
+        setBundleGroupName('');
+        setBundleKeywords('');
+        setColdSceneTriggerMs('');
         setApplyToAll(true);
         setSelectedScene(null);
         setStep('scene');
@@ -272,7 +329,7 @@ export function MaterialImport({ onAssetsChanged }: { onAssetsChanged?: () => vo
     } finally {
       setBusy(false);
     }
-  }, [selectedScene, files, batchMetadata, applyToAll]);
+  }, [selectedScene, files, batchMetadata, applyToAll, bundleGroupName, bundleKeywords, coldSceneTriggerMs, onAssetsChanged]);
 
   /** 步骤指示器（统一流程：选择场景 -> 上传文件 -> 填写元数据 -> 确认导入） */
   const steps = useMemo(() => {
@@ -374,9 +431,52 @@ export function MaterialImport({ onAssetsChanged }: { onAssetsChanged?: () => vo
       {/* Step 3: 元数据填写 */}
       {step === 'metadata' && selectedScene && (
         <Card title={`步骤 3：填写元数据 — ${selectedScene.label}`}>
+          {/* Bundle 级字段（关键词、冷场景触发阈值等） */}
+          {(selectedScene as any).bundleFields && (selectedScene as any).bundleFields.length > 0 && (
+            <div className="bundle-fields-section" style={{ marginBottom: 16, padding: '12px 16px', background: 'var(--bg-secondary)', borderRadius: 8, border: '1px solid var(--border-color)' }}>
+              {(selectedScene as any).bundleFields.map((field: any, idx: number) => (
+                <div key={field.key} style={{ marginBottom: idx > 0 ? 16 : 0 }}>
+                  <label style={{ display: 'block', marginBottom: 8, fontWeight: 500, fontSize: 14 }}>
+                    {field.label}
+                    {field.required && <span className="required" aria-hidden="true" style={{ color: 'var(--danger)', marginLeft: 4 }}>必填</span>}
+                  </label>
+                  {field.type === 'text' && (
+                    <input
+                      type="text"
+                      value={
+                        field.key === 'bundle_group_name'
+                          ? bundleGroupName
+                          : field.key === 'bundle_keywords'
+                            ? bundleKeywords
+                            : ''
+                      }
+                      onChange={(e) => {
+                        if (field.key === 'bundle_group_name') setBundleGroupName(e.target.value);
+                        if (field.key === 'bundle_keywords') setBundleKeywords(e.target.value);
+                      }}
+                      placeholder={field.placeholder}
+                      style={{ width: '100%', padding: '8px 12px', fontSize: 14, border: '1px solid var(--border-color)', borderRadius: 6, background: 'var(--bg-primary)', color: 'var(--text-primary)' }}
+                    />
+                  )}
+                  {field.type === 'number' && (
+                    <input
+                      type="number"
+                      value={field.key === 'cold_scene_trigger_ms' ? (coldSceneTriggerMs === '' ? '' : coldSceneTriggerMs) : ''}
+                      onChange={(e) => field.key === 'cold_scene_trigger_ms' && setColdSceneTriggerMs(e.target.value === '' ? '' : Number(e.target.value))}
+                      placeholder={field.placeholder}
+                      min="1000"
+                      max="300000"
+                      style={{ width: '100%', padding: '8px 12px', fontSize: 14, border: '1px solid var(--border-color)', borderRadius: 6, background: 'var(--bg-primary)', color: 'var(--text-primary)' }}
+                    />
+                  )}
+                  {field.hint && <p className="hint" style={{ marginTop: 6, fontSize: 12 }}>{field.hint}</p>}
+                </div>
+              ))}
+            </div>
+          )}
           <MetadataForm
             config={selectedScene}
-            files={displayFiles}
+            files={files}
             batchMetadata={batchMetadata}
             onBatchMetadataChange={setBatchMetadata}
             onFileMetadataChange={handleFileMetadataChange}
@@ -416,15 +516,34 @@ export function MaterialImport({ onAssetsChanged }: { onAssetsChanged?: () => vo
 
             <div className="summary-section">
               <h4>元数据</h4>
+              {selectedScene.key === 'talent' && (
+                <div style={{ marginBottom: 12 }}>
+                  <div>
+                    <strong>节目/曲目名称：</strong>
+                    <span style={{ marginLeft: 8, fontFamily: 'monospace', fontSize: 13 }}>
+                      {bundleGroupName.trim() || '（未填写）'}
+                    </span>
+                  </div>
+                  <div style={{ marginTop: 4 }}>
+                    <strong>Bundle 关键词：</strong>
+                    <span style={{ marginLeft: 8, fontFamily: 'monospace', fontSize: 13 }}>
+                      {bundleKeywords || '（无）'}
+                    </span>
+                  </div>
+                  <div style={{ marginTop: 4, fontSize: 12, color: 'var(--text-secondary)' }}>
+                    冷场景触发阈值：{(coldSceneTriggerMs !== '' ? coldSceneTriggerMs : DEFAULT_COLD_SCENE_TRIGGER_MS)}ms
+                  </div>
+                </div>
+              )}
               {applyToAll && selectedScene?.supportsBatchApply ? (
                 // 批量模式：显示统一的 batchMetadata
                 <pre className="metadata-json">
                   {JSON.stringify(batchMetadata, null, 2)}
                 </pre>
               ) : (
-                // 列表模式（通用素材、才艺视频）：显示每个文件的元数据
+                // 列表模式（通用素材、才艺全部素材含音频）：显示每个文件的元数据
                 <div className="metadata-list-summary">
-                  {displayFiles.map((file, index) => (
+                  {files.map((file, index) => (
                     <div key={file.id} className="file-metadata-summary">
                       <div className="file-metadata-header">
                         <span className="file-index">{index + 1}</span>
@@ -443,7 +562,7 @@ export function MaterialImport({ onAssetsChanged }: { onAssetsChanged?: () => vo
             <div className="summary-section">
               <h4>文件列表</h4>
               <ul className="file-summary-list">
-                {displayFiles.map((file) => (
+                {files.map((file) => (
                   <li key={file.id}>
                     <span className="file-name">{file.name}</span>
                     <span className="file-meta">

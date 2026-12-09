@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import type { MaterialFile, SceneImportConfig, MetadataFieldDef } from '../types';
 
 interface MetadataFormProps {
@@ -37,82 +37,12 @@ export function MetadataForm({
   applyToAll,
   onApplyToAllChange,
 }: MetadataFormProps) {
-  /** 当前编辑文件的 triggerType 状态（用于动态显示字段） */
-  const [editingTriggerTypes, setEditingTriggerTypes] = useState<Record<string, string>>({});
-  /** 当前编辑文件的 clip_struct_type 状态（用于动态显示 main_sub_type 字段） */
-  const [editingClipStructTypes, setEditingClipStructTypes] = useState<Record<string, string>>({});
-
-  /** 过滤出当前应该显示的字段（根据 showWhen 条件） */
-  const visibleFields = useMemo(() => {
-    if (!config?.metadataFields?.length) return [];
-
-    // 使用第一个文件的 metadata 作为条件判断的基础
-    // 为列表模式提供默认的 triggerType 和 clip_struct_type 以便正确显示条件字段
-    const firstFileMeta = files[0]?.metadata || {};
-    const sampleMetadata = applyToAll
-      ? { ...batchMetadata, clip_struct_type: batchMetadata?.clip_struct_type || 'main' }
-      : { ...firstFileMeta, triggerType: firstFileMeta.triggerType || 'user_enter', clip_struct_type: firstFileMeta.clip_struct_type || 'main' };
-
-    return config.metadataFields.filter((field: MetadataFieldDef) => {
-      try {
-        return shouldShowField(field, sampleMetadata);
-      } catch (e) {
-        console.warn('shouldShowField error:', e, field);
-        return true; // 出错时默认显示
-      }
-    });
-  }, [config.metadataFields, batchMetadata, files, applyToAll]);
-
   /** 处理单字段变更 */
   const handleChange = (fileId: string, field: MetadataFieldDef, value: any) => {
     const file = files.find(f => f.id === fileId);
     if (!file) return;
     const next = { ...file.metadata, [field.key]: value };
-
-    // 如果是 triggerType 变更，更新本地状态以便立即显示/隐藏相关字段
-    if (field.key === 'triggerType') {
-      setEditingTriggerTypes(prev => ({ ...prev, [fileId]: value }));
-    }
-    // 如果是 clip_struct_type 变更，更新本地状态以便立即显示/隐藏 main_sub_type 字段
-    if (field.key === 'clip_struct_type') {
-      setEditingClipStructTypes(prev => ({ ...prev, [fileId]: value }));
-    }
-
     onFileMetadataChange(fileId, next);
-  };
-
-  /** 获取某文件当前的 triggerType（优先使用本地状态，再用 metadata） */
-  const getTriggerType = (fileId: string, metadata: Record<string, any>) => {
-    return editingTriggerTypes[fileId] || metadata?.triggerType;
-  };
-
-  /** 获取某文件当前的 clip_struct_type（优先使用本地状态，再用 metadata） */
-  const getClipStructType = (fileId: string, metadata: Record<string, any>) => {
-    return editingClipStructTypes[fileId] || metadata?.clip_struct_type;
-  };
-
-  /** 判断某文件的某字段是否显示 */
-  const isFieldVisibleForFile = (fileId: string, field: MetadataFieldDef, metadata: Record<string, any>) => {
-    if (!field?.showWhen) return true;
-    try {
-      const triggerType = getTriggerType(fileId, metadata);
-      const clipStructType = getClipStructType(fileId, metadata);
-      const checkMetadata: Record<string, any> = { ...metadata, triggerType, clip_struct_type: clipStructType };
-      if (typeof field.showWhen === 'function') {
-        return field.showWhen(checkMetadata);
-      }
-      const showWhen = field.showWhen as Record<string, string[]>;
-      for (const [key, allowedValues] of Object.entries(showWhen)) {
-        const value = checkMetadata[key];
-        if (value && Array.isArray(allowedValues) && allowedValues.includes(value)) {
-          return true;
-        }
-      }
-      return false;
-    } catch (e) {
-      console.warn('isFieldVisibleForFile error:', e, field);
-      return true; // 出错时默认显示
-    }
   };
 
   /** 处理批量应用开关变更 */
@@ -137,6 +67,19 @@ export function MetadataForm({
 
   // 批量应用模式：原有的单表单编辑
   if (applyToAll && config.supportsBatchApply) {
+    const visibleFields = useMemo(() => {
+      if (!config?.metadataFields?.length) return [];
+      const sampleMetadata = { ...batchMetadata, clip_struct_type: batchMetadata?.clip_struct_type || 'main' };
+      return config.metadataFields.filter((field: MetadataFieldDef) => {
+        try {
+          return shouldShowField(field, sampleMetadata);
+        } catch (e) {
+          console.warn('shouldShowField error:', e, field);
+          return true;
+        }
+      });
+    }, [config.metadataFields, batchMetadata]);
+
     return (
       <div className="metadata-form">
         <div className="form-header">
@@ -167,74 +110,65 @@ export function MetadataForm({
     );
   }
 
-  // 列表模式：每个文件独立编辑（通用素材导入）
-  // 才艺场景：仅对视频文件显示元数据配置（音频为伴奏，不需单独配置）
-  const displayFiles = config.videoOnlyMetadata
-    ? files.filter(f => f.type === 'video')
-    : files;
-
-  if (displayFiles.length === 0 && config.videoOnlyMetadata) {
-    return (
-      <div className="metadata-form metadata-list-mode">
-        <div className="form-header">
-          <h3>视频文件配置</h3>
-          <p className="hint">请先上传视频文件，音频文件（伴奏）不需要单独配置元数据</p>
-        </div>
-        <div className="metadata-empty">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
-            <rect x="3" y="3" width="18" height="18" rx="2" />
-            <path d="M9 9h6M9 13h6M9 17h4" />
-          </svg>
-          <p>暂无视频文件，请在上一步上传</p>
-        </div>
-      </div>
-    );
-  }
+  // 列表模式：每个文件独立编辑（保留音频文件展示，才艺场景音频自动识别为背景音乐）
+  const isTalentSimplified = config.key === 'talent' && config.videoOnlyMetadata;
 
   return (
     <div className="metadata-form metadata-list-mode">
       <div className="form-header">
-        <h3>{config.videoOnlyMetadata ? '为每个视频配置切片元数据' : '为每个素材配置调度策略与触发关键词'}</h3>
-        <p className="hint">{config.videoOnlyMetadata ? '音频文件（伴奏）将自动关联到同组视频，无需单独配置' : '调度策略为必填项，触发关键词可选填'}</p>
+        <h3>{isTalentSimplified ? '为每个视频配置切片环节与素材结构类型' : '为每个素材配置调度策略与触发关键词'}</h3>
+        <p className="hint">{isTalentSimplified ? '视频需选择切片环节与素材结构类型；音频文件已自动识别为背景音乐 (music)' : '调度策略为必填项，触发关键词可选填'}</p>
       </div>
 
       <div className="file-metadata-list">
-        {displayFiles.map((file, index) => (
-          <div key={file.id} className="file-metadata-card">
-            <div className="file-metadata-header">
-              <span className="file-index">{index + 1}</span>
-              <div className="file-info">
-                <span className="file-name">{file.name}</span>
-                {file.typeLabel && <span className="chip chip-type">{file.typeLabel}</span>}
-                <span className="file-size">{(file.size / 1024 / 1024).toFixed(1)} MB</span>
-              </div>
-            </div>
-
-            <div className="file-fields">
-              {config.metadataFields
-                .filter(field => isFieldVisibleForFile(file.id, field, file.metadata))
-                .map((field) => (
-                <div key={field.key} className={`file-field ${field.required ? 'required' : ''}`}>
-                  <label htmlFor={`meta-${file.id}-${field.key}`} className="field-label">
-                    {field.label}
-                    {field.required && <span className="required" aria-hidden="true">*</span>}
-                    {field.hint && <span className="field-hint-tooltip" title={field.hint} />}
-                  </label>
-                  <div className="field-control">
-                    {renderField(
-                      field,
-                      file.metadata,
-                      (value) => handleChange(file.id, field, value),
-                      `${file.id}-${field.key}`
-                    )}
-                    {field.hint && !field.required && <p className="hint">{field.hint}</p>}
-                    {field.required && !file.metadata[field.key] && <p className="field-error">此字段为必填</p>}
-                  </div>
+        {files.map((file, index) => {
+          const isAutoMusicAudio = Boolean(config.videoOnlyMetadata) && file.type === 'audio';
+          return (
+            <div key={file.id} className="file-metadata-card">
+              <div className="file-metadata-header">
+                <span className="file-index">{index + 1}</span>
+                <div className="file-info">
+                  <span className="file-name">{file.name}</span>
+                  {file.typeLabel && <span className="chip chip-type">{file.typeLabel}</span>}
+                  {isAutoMusicAudio && <span className="chip chip-ok">背景音乐 (music)</span>}
+                  <span className="file-size">{(file.size / 1024 / 1024).toFixed(1)} MB</span>
                 </div>
-              ))}
+              </div>
+
+              {isAutoMusicAudio ? (
+                <div className="file-fields simplified">
+                  <p className="hint" style={{ margin: 0 }}>
+                    已自动配置为背景音乐（<code>clip_struct_type: music</code>，有声、一次性播放，无需手动填写视频环节）
+                  </p>
+                </div>
+              ) : (
+                <div className="file-fields simplified">
+                  {config.metadataFields
+                    .filter(field => shouldShowField(field, file.metadata))
+                    .map((field) => (
+                    <div key={field.key} className={`file-field ${field.required ? 'required' : ''}`}>
+                      <label htmlFor={`meta-${file.id}-${field.key}`} className="field-label">
+                        {field.label}
+                        {field.required && <span className="required" aria-hidden="true">*</span>}
+                        {field.hint && <span className="field-hint-tooltip" title={field.hint} />}
+                      </label>
+                      <div className="field-control">
+                        {renderField(
+                          field,
+                          file.metadata,
+                          (value) => handleChange(file.id, field, value),
+                          `${file.id}-${field.key}`
+                        )}
+                        {field.hint && !field.required && <p className="hint">{field.hint}</p>}
+                        {field.required && !file.metadata[field.key] && <p className="field-error">此字段为必填</p>}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );

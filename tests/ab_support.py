@@ -23,9 +23,11 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import infra.db as db
-from broadcast_director import bundle_importer
+from broadcast_director import bundle_importer, scene_registry, streamer
 from broadcast_director.api import create_app as create_b_app
+from broadcast_director.api import execute_action
 from broadcast_director.audit import write_audit
+from broadcast_director.bundle_state_machine import SceneController
 from broadcast_director.compliance_gate import ComplianceGate
 from broadcast_director.state import BState
 from console.shell import create_app as create_console_app
@@ -156,6 +158,119 @@ def open_b_client(state: BState) -> Iterator[tuple[FastAPI, TestClient]]:
     app.state.state = state           # also usable without the context manager
     with TestClient(app) as client:
         yield app, client
+
+
+def make_configured_bundle_state(
+    tmp_path: Path,
+    monkeypatch: Any,
+    *,
+    keywords: tuple[str, str] = ("welcome", "price"),
+) -> tuple[BState, list[str], FastAPI]:
+    """Build a two-bundle B app whose SceneController is the real scheduler.
+
+    Versions are synthetic so the lifespan cannot overwrite the hand-built
+    indexes; the scene config still comes from ``config/scenes.json``.
+    """
+    catalog = scene_registry.load_catalog(str(CONFIG_DIR))
+    scene = catalog.get(catalog.default_scene)
+    if not scene.configured:
+        scene = next((s for s in catalog.scenes if s.configured), None)
+    if scene is None:
+        raise RuntimeError("config/scenes.json must contain a configured scene")
+    versions = ["v-pipe-A", "v-pipe-B"]
+
+    bundles = tmp_path / "bundles"
+    for version, keyword in zip(versions, keywords, strict=True):
+        bundle = bundles / version
+        clips_dir = bundle / "clips"
+        clips_dir.mkdir(parents=True, exist_ok=True)
+        for fname in ("opening.mp4", "music.mp4", "main.mp4", "ending.mp4"):
+            (clips_dir / fname).write_bytes(b"fake-media-bytes")
+        manifest = {
+            "schema_version": "2.0.0",
+            "bundle_version": version,
+            "bundle_group": "group",
+            "bundle_group_code": "grp",
+            "keywords": [keyword],
+            "interruptible": True,
+            "clips": [
+                {"clip_id": f"{version}-opening", "clip_type": "opening",
+                 "duration_ms": 1000, "media": "clips/opening.mp4"},
+                {"clip_id": f"{version}-music", "clip_type": "music",
+                 "duration_ms": 2000, "media": "clips/music.mp4"},
+                {"clip_id": f"{version}-main", "clip_type": "main",
+                 "duration_ms": 5000, "media": "clips/main.mp4"},
+                {"clip_id": f"{version}-ending", "clip_type": "ending",
+                 "duration_ms": 1000, "media": "clips/ending.mp4"},
+            ],
+        }
+        (bundle / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    policy = load_policy()
+    policy.update({
+        "db_path_b": str(tmp_path / "b.db"),
+        "bundles_dir": str(bundles),
+        "config_dir": str(CONFIG_DIR),
+    })
+    state = BState(
+        conn=db.setup("B", db_path=str(tmp_path / "b.db")),
+        policy=policy,
+        bundles_dir=bundles,
+        gate=ComplianceGate(),
+        indexes={},
+        active={"bundle_version": versions[0]},
+        env=runtime_env(),
+    )
+    # 仅索引 main 切片（与 dispatch_index.build_five_indexes 契约一致）
+    main_indexes = {
+        version: {
+            "by_clip_id": {
+                f"{version}-main": {
+                    "clip_id": f"{version}-main",
+                    "clip_type": "main",
+                    "media": "clips/main.mp4",
+                    "duration_ms": 5000,
+                }
+            },
+            "by_intent": {},
+            "by_role": {},
+            "by_topic": {},
+            "by_intent_role": {},
+        }
+        for version in versions
+    }
+    state.bundle_indexes = main_indexes
+    state.indexes = main_indexes[versions[0]]
+    state.scene = scene.key
+
+    app = create_b_app(state)
+    state.scene_controller = SceneController(
+        scene_key=scene.key,
+        bundles_dir=bundles,
+        bundle_groups=[
+            {"name": "A", "bundle_version": versions[0]},
+            {"name": "B", "bundle_version": versions[1]},
+        ],
+        active_getter=lambda: state.active,
+        on_action=lambda action: execute_action(app, state, action),
+        scene_config=scene,
+    )
+    streamer.reset_runtime()
+    state.scene_controller.enter_initial_bundle()
+    return state, versions, app
+
+
+@contextmanager
+def open_configured_bundle_client(
+    tmp_path: Path,
+    monkeypatch: Any,
+    *,
+    keywords: tuple[str, str] = ("welcome", "price"),
+) -> Iterator[tuple[BState, list[str], TestClient]]:
+    state, versions, app = make_configured_bundle_state(
+        tmp_path, monkeypatch, keywords=keywords)
+    with TestClient(app) as client:
+        yield state, versions, client
 
 
 def make_console_app(env: AbEnv, transport: Any = None,

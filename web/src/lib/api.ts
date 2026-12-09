@@ -75,6 +75,13 @@ export function post<T>(path: string, body: unknown): Promise<T> {
   return api<T>(path, { method: 'POST', body: JSON.stringify(body) });
 }
 
+export function patch<T>(path: string, body?: unknown): Promise<T> {
+  return api<T>(path, {
+    method: 'PATCH',
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+}
+
 export function get<T>(path: string): Promise<T> {
   return api<T>(path, { method: 'GET' });
 }

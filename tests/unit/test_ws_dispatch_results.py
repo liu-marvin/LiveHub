@@ -19,7 +19,6 @@ from fastapi import FastAPI, WebSocket
 
 import infra.db as db
 from broadcast_director import api as b_api
-from broadcast_director import scheduler
 from broadcast_director.compliance_gate import ComplianceGate
 from broadcast_director.state import BState
 from shared_core.policy_config import load_policy
@@ -59,28 +58,22 @@ def test_ready_rejects_missing_ws_protocol(
     assert "websocket protocol library" in err["message"]
 
 
-def test_throttled_switch_writes_audit(
+def test_unmatched_or_failed_execution_writes_audit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    state = _state(tmp_path)
-    monkeypatch.setattr(
-        scheduler, "switch",
-        lambda prepared, mode: scheduler.DispatchReceipt(
-            accepted=False,
-            detail="switch rate cap (12/min) reached; switch dropped"),
-    )
-    with S.open_b_client(state) as (_app, client):
+    with S.open_configured_bundle_client(tmp_path, monkeypatch) as (state, _versions, client):
+        # 未命中任何关键词/intent 的事件应记录 clip_unmatched 审计
         body = S.assert_ok(client.post("/api/event", json={
-            "source": "dyhub", "upstream_event_id": "throttle-1",
-            "kind": "chat", "text": "测试", "user": "alice",
+            "source": "dyhub", "upstream_event_id": "unmatched-1",
+            "kind": "chat", "text": "完全不匹配的随机弹幕", "user": "alice",
         }))["data"]
+        assert body["decision"]["status"] == "unmatched"
         assert body["decision"]["played"] == 0
     row = state.conn.execute(
-        "SELECT event_id, action, reason FROM audit_event WHERE action='clip_throttled'",
+        "SELECT event_id, action, reason FROM audit_event WHERE action='clip_unmatched'",
     ).fetchone()
     assert row is not None
-    assert row["event_id"] == "throttled-dyhub-throttle-1"
-    assert "12/min" in str(row["reason"])
+    assert row["event_id"] == "unmatched-dyhub-unmatched-1"
 
 
 def test_uvicorn_ws_upgrade_really_works() -> None:

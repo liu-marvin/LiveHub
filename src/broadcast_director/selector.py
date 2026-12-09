@@ -1,173 +1,416 @@
-"""基于五个调度索引的确定性只读片段选择。
+"""Bundle 级选择器：极简选择器，仅维护 bundle 级索引
 
-缺失 / 空的主索引集会拒绝整个 bundle（IndexError_）；
-绝不静默降级为硬编码的 'single' 片段。角色缺失的片段
-会被共享构建器实体化为 'single'，并在返回的快照中
-作为可见警告呈现。
+新架构：
+- 不再使用 clip 级 5 索引（by_intent, by_role, by_topic, by_intent_role, by_clip_id）
+- 仅维护 bundle 级索引：bundle_version -> {keywords, interruptible, main_clip_ids, ...}
+- 事件调度：关键词匹配 bundle.keywords，包含即切换
+- 冷场策略：round_robin / weighted / fixed_sequence
 """
+
 from __future__ import annotations
 
-import json
-from pathlib import Path
-from typing import Any
-
-from infra.timebase import wall_ms
-from shared_core.dispatch_index import IndexError_, build_five_indexes
-
-ROLE_ORDER = ("ack", "core", "tail", "repeat", "single")
-PRIMARY_INDEXES = ("by_intent", "by_role", "by_topic", "by_intent_role", "by_clip_id")
-RECENT_WINDOW = 6
+from shared_core.dispatch_index import IndexError_ as SharedIndexError_
 
 
-def load_indexes(bundle_dir: str | Path, taxonomy: dict | None = None) -> dict:
-    """从 manifest.json 重建索引快照（不导入 A 侧）。"""
-    root = Path(bundle_dir)
-    mf = root / "manifest.json"
-    if not mf.exists():
-        raise IndexError_("manifest.json missing: reject whole bundle")
-    manifest = json.loads(mf.read_text(encoding="utf-8"))
-    indexes = build_five_indexes(manifest, taxonomy)
-    missing = [k for k in PRIMARY_INDEXES if not indexes.get(k)]
-    if missing:
-        raise IndexError_(f"primary index missing as a whole: {missing}; reject bundle")
-    warnings = [
-        str(c.get("clip_id"))
-        for c in manifest.get("clips", [])
-        if "role materialised to single" in (c.get("warnings") or [])
-    ]
-    if warnings:
-        # 可见警告：共享构建器实体化了一个缺失的角色。
-        indexes["_warnings"] = {"materialised_single": warnings}
-    return indexes
+class BundleIndex:
+    """Bundle 级索引：内存中的 bundle 元数据缓存"""
+
+    def __init__(self):
+        self.bundle_index: dict[str, dict] = {}
+
+    def add_bundle(self, manifest: dict) -> None:
+        """从 manifest 添加 bundle 到索引"""
+        bundle_version = manifest.get("bundle_version")
+        if not bundle_version:
+            return
+
+        # 解析关键词（兼容字符串和列表）
+        keywords = manifest.get("keywords", [])
+        if isinstance(keywords, str):
+            keywords = [k.strip() for k in keywords.split(",") if k.strip()]
+
+        # 提取主片段
+        main_clip_ids = []
+        for clip in manifest.get("clips", []):
+            clip_type = clip.get("clip_type", "main")
+            clip_phase = clip.get("clip_phase", clip_type)
+            if clip_type == "main" or clip_phase == "main":
+                clip_id = clip.get("clip_id")
+                if clip_id:
+                    main_clip_ids.append(clip_id)
+
+        self.bundle_index[bundle_version] = {
+            "bundle_version": bundle_version,
+            "bundle_group": manifest.get("bundle_group", "unknown"),
+            "bundle_group_code": manifest.get("bundle_group_code", "unknown"),
+            "keywords": keywords,
+            "interruptible": manifest.get("interruptible", True),
+            "cold_scene_strategy": manifest.get("cold_scene_strategy", "round_robin"),
+            "cold_scene_config": manifest.get("cold_scene_config", {}),
+            "cold_scene_trigger_ms": manifest.get("cold_scene_trigger_ms", 5000),
+            # P2 新增：冷场最小间隔控制
+            "cold_scene_min_interval_ms": manifest.get("cold_scene_min_interval_ms", 60000),
+            # P2 新增：冷场进入过渡动画
+            "idle_enter": manifest.get("idle_enter", "fade"),
+            # P2 新增：bundle 切换过渡效果配置
+            "transition": manifest.get("transition", {"type": "crossfade", "duration_ms": 450}),
+            "main_clip_ids": main_clip_ids,
+        }
+
+    def remove_bundle(self, bundle_version: str) -> None:
+        """从索引移除 bundle"""
+        self.bundle_index.pop(bundle_version, None)
+
+    def get_bundle(self, bundle_version: str) -> dict | None:
+        """获取单个 bundle 信息"""
+        return self.bundle_index.get(bundle_version)
+
+    def get_all_bundles(self) -> list[dict]:
+        """获取所有 bundle 列表"""
+        return list(self.bundle_index.values())
+
+    def get_all_bundle_versions(self) -> list[str]:
+        """获取所有 bundle_version 列表"""
+        return list(self.bundle_index.keys())
 
 
-def _cooling(cid: str, cooldown: Any, now_ms: int) -> bool:
-    if not cooldown:
-        return False
-    if isinstance(cooldown, (set, frozenset, list, tuple)):
-        return cid in cooldown
-    if isinstance(cooldown, dict):
-        v = cooldown.get(cid)
-        if v is None:
-            return False
-        if isinstance(v, (int, float)):
-            return now_ms < int(v)
-        return bool(v)
-    return False
+# 全局单例索引
+_bundle_index = BundleIndex()
 
 
-def _event_value(evt: Any, name: str) -> Any:
-    if isinstance(evt, dict):
-        return evt.get(name)
-    return getattr(evt, name, None)
+def get_bundle_index() -> BundleIndex:
+    """获取全局 bundle 索引"""
+    return _bundle_index
 
 
-def _scoped_pool(indexes: dict, product_id: str) -> set[str] | None:
-    by_product = indexes.get("by_product") or {}
-    if not product_id or not by_product:
-        return None
-    scope = {str(c) for c in by_product.get(product_id, [])}
-    scope.update(str(c) for c in by_product.get("__common__", []))
-    return scope
+def clear_bundle_index() -> None:
+    """清空索引（测试用）"""
+    _bundle_index.bundle_index.clear()
 
 
-def _trigger_preferred(indexes: dict, evt: Any) -> set[str]:
-    by_phrase = indexes.get("by_trigger_phrase") or {}
-    if not by_phrase:
-        return set()
-    preferred: set[str] = set()
-    phrase = str(_event_value(evt, "trigger_phrase") or "").strip()
-    if phrase:
-        preferred.update(str(c) for c in by_phrase.get(phrase, []))
-    text = str(_event_value(evt, "text_redacted") or _event_value(evt, "text") or "")
-    if text:
-        for key, clips in by_phrase.items():
-            if key and str(key) in text:
-                preferred.update(str(c) for c in clips)
-    return preferred
+def pick_bundle_for_event(
+    event_text: str | None,
+    current_bundle: str,
+    all_bundles: list[dict] | None = None,
+) -> str | None:
+    """关键词匹配：包含即切换
 
+    Args:
+        event_text: 事件文本（弹幕内容、礼物名等）
+        current_bundle: 当前正在播放的 bundle_version
+        all_bundles: 可选，直接传入 bundle 列表；不传则使用全局索引
 
-def pick_composed_with_reason(evt: Any, indexes: dict, cooldown: Any,
-                              recent: list[str]) -> tuple[list[str], str | None]:
-    """返回 (picks, unmatched_reason)；不修改调用方的拒绝语义。"""
-    if not isinstance(indexes, dict):
-        raise IndexError_("indexes payload missing: reject whole bundle")
-    missing = [k for k in PRIMARY_INDEXES if not indexes.get(k)]
-    if missing:
-        raise IndexError_(f"primary index missing as a whole: {missing}; reject bundle")
-    by_role = indexes.get("by_role") or {}
-    if not any(by_role.get(r) for r in ROLE_ORDER):
-        raise IndexError_("all role pools empty: reject whole bundle")
-
-    product_id = str(_event_value(evt, "product_id") or "").strip()
-    scope = _scoped_pool(indexes, product_id)
-    if scope is not None:
-        all_pools = {str(c) for role in ROLE_ORDER for c in (by_role.get(role) or [])}
-        if not scope.intersection(all_pools):
-            return [], "product_no_clips"
-
-    # 小切片库保护：recent 窗口不得超过实际可用池的规模，否则
-    # 三条切片全部被 banned，每个事件都触发整包拒绝并永远停在待调度。
-    pool_size = len({str(c) for role in ROLE_ORDER for c in (by_role.get(role) or [])})
-    window = min(RECENT_WINDOW, max(0, pool_size - 1))
-    banned = {str(x) for x in recent[-window:]} if window else set()
-    now_ms = wall_ms()
-    intent = _event_value(evt, "intent")
-    preferred = set(indexes.get("by_intent", {}).get(intent, [])) if intent else set()
-    trigger_preferred = _trigger_preferred(indexes, evt)
-
-    # 先检查是否有任何 role 池包含匹配 intent 的片段
-    # 如果完全没有匹配 intent 的片段，直接返回空（不抛出错误）
-    any_intent_match = False
-    for role in ROLE_ORDER:
-        pool = [str(c) for c in (by_role.get(role) or [])]
-        candidates = [c for c in pool
-                      if (scope is None or c in scope)
-                      and c not in banned and not _cooling(c, cooldown, now_ms)]
-        intent_matched = ([c for c in candidates if c in trigger_preferred]
-                          + [c for c in candidates if c in preferred and c not in trigger_preferred])
-        if intent_matched:
-            any_intent_match = True
-            break
-
-    if not any_intent_match:
-        return [], "intent_no_matching_clips"
-
-    picked: list[str] = []
-    for role in ROLE_ORDER:
-        pool = [str(c) for c in (by_role.get(role) or [])]
-        if not pool:
-            continue                       # 空池：跳过该段
-        candidates = [c for c in pool
-                      if (scope is None or c in scope)
-                      and c not in banned and not _cooling(c, cooldown, now_ms)]
-        if not candidates:
-            continue
-        # 仅从匹配 intent 的候选中选择（trigger_preferred > preferred）
-        # 如果该 role 池中无匹配 intent 的片段，跳过该 role（不回退到非匹配片段）
-        intent_matched = ([c for c in candidates if c in trigger_preferred]
-                          + [c for c in candidates if c in preferred and c not in trigger_preferred])
-        if not intent_matched:
-            continue  # 该 role 无匹配 intent 的片段，跳过
-        chosen = intent_matched[0]
-        picked.append(chosen)
-        banned.add(chosen)
-    if not picked:
-        if scope is not None:
-            return [], "product_scope_no_available_clips"
-        raise IndexError_("all role pools cooled down or excluded: reject whole bundle")
-    return picked, None
-
-
-def pick_composed(evt: Any, indexes: dict, cooldown: Any,
-                  recent: list[str]) -> list[str]:
-    """五个角色池按固定顺序；空池跳过其对应段。
-
-    索引集整体缺失、所有池为空，或所有候选都在冷却 /
-    最近播放过，都会抛出 IndexError_（拒绝整个 bundle），
-    而不是静默降级为单个片段。
+    Returns:
+        目标 bundle_version，无匹配返回 None
     """
-    picks, reason = pick_composed_with_reason(evt, indexes, cooldown, recent)
-    if not picks:
-        raise IndexError_(reason or "no clips selected: reject whole bundle")
-    return picks
+    if not event_text:
+        return None
+
+    bundles = all_bundles if all_bundles is not None else _bundle_index.get_all_bundles()
+    if not bundles:
+        return None
+
+    for bundle in bundles:
+        # 跳过当前 bundle（避免自切换）
+        if bundle.get("bundle_version") == current_bundle:
+            continue
+
+        # 检查 interruptible
+        if not bundle.get("interruptible", True):
+            continue
+
+        keywords = bundle.get("keywords", [])
+        if not keywords:
+            continue
+
+        # 包含即切换
+        for kw in keywords:
+            if kw and kw in event_text:
+                return bundle.get("bundle_version")
+
+    return None
+
+
+def pick_next_bundle_cold(
+    current_bundle: str,
+    bundle_groups: list[dict],
+    strategy: str = "round_robin",
+    config: dict | None = None,
+    cold_scene_trigger_ms: int = 30000,
+    min_interval_ms: int = 60000,
+    last_cold_switch_ms: int = 0,
+    now_ms: int | None = None,
+) -> tuple[str | None, str | None]:
+    """冷场策略选择下一 bundle
+
+    Args:
+        current_bundle: 当前 bundle_version
+        bundle_groups: 场景配置的 bundle_groups 列表
+            [{"name": "牵丝戏", "bundle_version": "v-xxx"}, ...]
+        strategy: "round_robin" | "weighted" | "fixed_sequence" | "disabled"
+        config: 策略配置
+            - weighted: {"weights": {"bundle_group_name": weight}}
+            - fixed_sequence: ["bundle_group_name1", "bundle_group_name2", ...]
+        cold_scene_trigger_ms: 冷场触发阈值(ms)，默认 30秒
+        min_interval_ms: 两次冷场切换的最小间隔(ms)，默认 60秒
+        last_cold_switch_ms: 上次冷场切换的时间戳(ms)，用于间隔控制
+        now_ms: 可选当前时间戳(ms)，未传时读取 wall_ms()
+
+    Returns:
+        (目标 bundle_version, idle_enter_transition_type)
+        无可用 bundle 返回 (None, None)
+        idle_enter_transition_type: "fade" | "slide" | "zoom" | None (用于冷场进入时的过渡动画)
+    """
+    if strategy == "disabled":
+        return None, None
+
+    from infra.timebase import wall_ms
+    current_ms = wall_ms() if now_ms is None else now_ms
+
+    # 冷场间隔控制：未达到最小间隔则不触发冷场切换
+    if last_cold_switch_ms > 0 and (current_ms - last_cold_switch_ms) < min_interval_ms:
+        return None, None
+
+    if not bundle_groups:
+        return None, None
+
+    # 构建 name -> bundle_version 映射
+    name_to_version = {}
+    version_to_name = {}
+    for group in bundle_groups:
+        name = group.get("name")
+        version = group.get("bundle_version")
+        if name and version:
+            name_to_version[name] = version
+            version_to_name[version] = name
+
+    if current_bundle not in version_to_name:
+        # 当前 bundle 不在组中，返回第一个可用
+        for group in bundle_groups:
+            version = group.get("bundle_version")
+            if version and version != current_bundle:
+                return version, None
+        return None, None
+
+    current_name = version_to_name[current_bundle]
+
+    # 单 bundle 情况：无其他可选，返回自身
+    other_groups = [g for g in bundle_groups
+                   if g.get("bundle_version") and g.get("bundle_version") != current_bundle]
+    if not other_groups:
+        return current_bundle, None
+
+    next_version = None
+    idle_enter = None
+
+    if strategy == "round_robin":
+        # 轮询：在 bundle_groups 中找到当前位置，取下一个
+        current_idx = -1
+        for i, group in enumerate(bundle_groups):
+            if group.get("bundle_version") == current_bundle:
+                current_idx = i
+                break
+
+        if current_idx >= 0:
+            next_idx = (current_idx + 1) % len(bundle_groups)
+            next_version = bundle_groups[next_idx].get("bundle_version")
+            # 单 bundle 情况：next_version == current_bundle，直接返回
+            if next_version:
+                idle_enter = bundle_groups[next_idx].get("idle_enter", "fade")
+
+        # 兜底：返回第一个可用的
+        if not next_version:
+            for group in bundle_groups:
+                version = group.get("bundle_version")
+                if version:
+                    next_version = version
+                    idle_enter = group.get("idle_enter", "fade")
+                    break
+        return next_version, idle_enter
+
+    elif strategy == "weighted":
+        # 权重随机：根据配置权重选择，排除当前
+        if not config or "weighted" not in config or "weights" not in config["weighted"]:
+            # 无配置降级轮询
+            return pick_next_bundle_cold(current_bundle, bundle_groups, "round_robin", config,
+                                        cold_scene_trigger_ms, min_interval_ms, last_cold_switch_ms)
+
+        weights = config["weighted"]["weights"]
+        # 过滤掉当前 bundle 和无权重的
+        candidates = []
+        total_weight = 0.0
+        for group in other_groups:
+            name = group.get("name")
+            version = group.get("bundle_version")
+            if name in weights and version:
+                w = weights[name]
+                if w > 0:
+                    candidates.append((version, w, group.get("idle_enter", "fade")))
+                    total_weight += w
+
+        if not candidates:
+            return pick_next_bundle_cold(current_bundle, bundle_groups, "round_robin", config,
+                                        cold_scene_trigger_ms, min_interval_ms, last_cold_switch_ms)
+
+        # 加权随机选择
+        import random
+        r = random.random() * total_weight
+        accumulated = 0.0
+        for version, weight, idle in candidates:
+            accumulated += weight
+            if r <= accumulated:
+                return version, idle
+
+        # 兜底返回最后一个
+        return candidates[-1][0], candidates[-1][2]
+
+    elif strategy == "fixed_sequence":
+        # 固定序列：按预设顺序切换
+        if not config or "fixed_sequence" not in config:
+            return pick_next_bundle_cold(current_bundle, bundle_groups, "round_robin", config,
+                                        cold_scene_trigger_ms, min_interval_ms, last_cold_switch_ms)
+
+        sequence = config["fixed_sequence"]
+        if not sequence:
+            return pick_next_bundle_cold(current_bundle, bundle_groups, "round_robin", config,
+                                        cold_scene_trigger_ms, min_interval_ms, last_cold_switch_ms)
+
+        # 找到当前在序列中的位置
+        try:
+            current_seq_idx = sequence.index(current_name)
+            next_seq_idx = (current_seq_idx + 1) % len(sequence)
+            next_name = sequence[next_seq_idx]
+            next_version = name_to_version.get(next_name)
+            if next_version:
+                # 找到对应的 group 获取 idle_enter
+                for group in bundle_groups:
+                    if group.get("bundle_version") == next_version:
+                        idle_enter = group.get("idle_enter", "fade")
+                        break
+            return next_version, idle_enter
+        except ValueError:
+            # 当前不在序列中，返回序列第一个
+            first_name = sequence[0]
+            next_version = name_to_version.get(first_name)
+            if next_version:
+                for group in bundle_groups:
+                    if group.get("bundle_version") == next_version:
+                        idle_enter = group.get("idle_enter", "fade")
+                        break
+            return next_version, idle_enter
+
+    else:
+        # 未知策略降级轮询
+        return pick_next_bundle_cold(current_bundle, bundle_groups, "round_robin", config,
+                                    cold_scene_trigger_ms, min_interval_ms, last_cold_switch_ms,
+                                    now_ms=current_ms)
+
+
+# General Audio 索引：5 种固定通用音频类型
+GENERAL_AUDIO_INDEX = {
+    "user_enter": "general-user_enter",
+    "user_like": "general-user_like",
+    "user_gift": "general-user_gift",
+    "user_share": "general-user_share",
+    "user_follow": "general-user_follow",
+}
+
+
+# 兼容旧接口：build_five_indexes 已废弃
+def build_five_indexes(*args, **kwargs):
+    """废弃：clip 级 5 索引已移除，改用 bundle 级索引"""
+    raise NotImplementedError("clip 级 5 索引已废弃，请使用 BundleIndex")
+
+
+# 兼容旧接口
+class IndexError_(SharedIndexError_):
+    """索引错误（兼容别名，保持与 shared_core 异常链一致）"""
+    pass
+
+
+# 兼容旧接口：PRIMARY_INDEXES, ROLE_ORDER 已废弃
+PRIMARY_INDEXES = ()
+ROLE_ORDER = ()
+
+
+def load_indexes(*args, **kwargs):
+    """废弃：请使用 BundleIndex.add_bundle()"""
+    raise NotImplementedError("请使用 BundleIndex")
+
+
+def pick_composed(*args, **kwargs):
+    """废弃：clip 级选择已移除"""
+    raise NotImplementedError("clip 级选择已废弃，请使用 BundlePlaybackState")
+
+
+def pick_composed_with_reason(
+    evt: object,
+    indexes: dict,
+    cooldown: dict,
+    recent: list,
+) -> tuple[list[str], str | None]:
+    """兼容层：旧选择器接口 -> 新架构 BundlePlaybackState 逻辑
+
+    兼容 dict 与 object 两种事件形态；保留 product / trigger_phrase 过滤，
+    供 V1 兼容状态机与旧测试使用。实际调度走新架构。
+    """
+
+    def value(key: str) -> str:
+        if isinstance(evt, dict):
+            raw = evt.get(key, "")
+        else:
+            raw = getattr(evt, key, "")
+        return str(raw or "")
+
+    primary = ("by_intent", "by_role", "by_topic", "by_intent_role", "by_clip_id")
+    indexes = indexes or {}
+    if any(key not in indexes for key in primary):
+        raise IndexError_("index set missing as a whole: reject bundle")
+
+    main_clip_ids = set(indexes["by_clip_id"])
+    if not main_clip_ids:
+        return [], "no_main_clips_available"
+
+    intent = value("intent")
+    product_id = value("product_id")
+    trigger_phrase = value("trigger_phrase")
+
+    allowed = set(main_clip_ids)
+    product_specific: set[str] = set()
+    if product_id:
+        product_specific = set(indexes.get("by_product", {}).get(product_id, []))
+        scoped = set(product_specific)
+        scoped.update(indexes.get("by_product", {}).get("__common__", []))
+        if not scoped:
+            return [], "product_no_clips"
+        allowed &= scoped
+
+    candidate_ids = set()
+    by_intent_role = indexes.get("by_intent_role", {})
+    for role in ("ack", "core", "tail", "single", "repeat"):
+        candidate_ids.update(by_intent_role.get((intent, role), []))
+        candidate_ids.update(by_intent_role.get(f"{intent}|{role}", []))
+    if not candidate_ids:
+        candidate_ids.update(indexes.get("by_intent", {}).get(intent, []))
+
+    phrase_picks = [
+        cid for cid in indexes.get("by_trigger_phrase", {}).get(trigger_phrase, [])
+        if cid in allowed
+    ]
+    candidates = [cid for cid in candidate_ids if cid in allowed]
+    if product_id and any(cid in product_specific for cid in candidates):
+        candidates = [cid for cid in candidates if cid in product_specific]
+    ordered = list(dict.fromkeys(phrase_picks + candidates))
+
+    now_ms = __import__('infra.timebase', fromlist=['wall_ms']).wall_ms()
+
+    def cooling(cid: str) -> bool:
+        if isinstance(cooldown, dict):
+            return cid in cooldown and now_ms < cooldown[cid]
+        checker = getattr(cooldown, "is_cooling", None)
+        return bool(checker(cid)) if callable(checker) else False
+
+    available = [cid for cid in ordered if not cooling(cid) and cid not in recent]
+    if not available:
+        return [], "no_available_after_filter"
+    return available[:3], None

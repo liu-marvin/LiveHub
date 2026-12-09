@@ -44,9 +44,18 @@ class BundleGroupConfig:
     """Bundle 分组配置：名称 + 版本号（可为空，表示未配置）"""
     name: str
     bundle_version: str  # 空字符串表示未配置
+    idle_enter: str = "fade"
+    transition: dict[str, object] | None = None
 
-    def as_dict(self) -> dict[str, str]:
-        return {"name": self.name, "bundle_version": self.bundle_version or None}
+    def as_dict(self) -> dict[str, object]:
+        result: dict[str, object] = {
+            "name": self.name,
+            "bundle_version": self.bundle_version or None,
+            "idle_enter": self.idle_enter,
+        }
+        if self.transition is not None:
+            result["transition"] = dict(self.transition)
+        return result
 
 
 @dataclass(frozen=True)
@@ -56,9 +65,11 @@ class SceneConfig:
     bundle_groups: tuple[BundleGroupConfig, ...]
     event_library: str | None
     presets: tuple[EventPreset, ...] = ()
-    # 冷场策略配置
+    # 冷场策略与阈值：config/scenes.json 是唯一来源
     cold_scene_strategy: str = "round_robin"  # round_robin | weighted | fixed_sequence | disabled
     cold_scene_config: dict | None = None
+    cold_scene_trigger_ms: int = 30000
+    cold_scene_min_interval_ms: int = 60000
 
     @property
     def configured(self) -> bool:
@@ -92,6 +103,8 @@ class SceneConfig:
             "events": [p.as_dict() for p in self.presets],
             "cold_scene_strategy": self.cold_scene_strategy,
             "cold_scene_config": self.cold_scene_config,
+            "cold_scene_trigger_ms": self.cold_scene_trigger_ms,
+            "cold_scene_min_interval_ms": self.cold_scene_min_interval_ms,
         }
 
 
@@ -207,7 +220,15 @@ def _parse_bundle_groups(data: dict[str, object], context: str) -> tuple[BundleG
             version = _optional_str(gdata, "bundle_version", gctx)
             if version is not None and not _VERSION_RE.fullmatch(version):
                 raise ValueError(f"{gctx}.bundle_version invalid: {version}")
-            groups.append(BundleGroupConfig(name=name, bundle_version=version or ""))
+            idle_enter = _optional_str(gdata, "idle_enter", gctx) or "fade"
+            transition_raw = gdata.get("transition")
+            transition = dict(transition_raw) if isinstance(transition_raw, dict) else None
+            groups.append(BundleGroupConfig(
+                name=name,
+                bundle_version=version or "",
+                idle_enter=idle_enter,
+                transition=transition,
+            ))
         return tuple(groups)
 
     # 兼容旧版：单一 bundle_version 字段 -> 转为 default 分组
@@ -231,14 +252,22 @@ def _parse_scene(root: Path, item: object, seen: set[str]) -> SceneConfig:
     label = _require_str(data, "label", f"scene {key}")
     bundle_groups = _parse_bundle_groups(data, f"scene {key}")
     library = _optional_str(data, "event_library", f"scene {key}")
-    # 冷场策略配置（可选）
+    # 冷场策略与阈值：config/scenes.json 是唯一来源，缺失时回退到默认值
     cold_scene_strategy = _optional_str(data, "cold_scene_strategy", f"scene {key}") or "round_robin"
     cold_scene_config_raw = data.get("cold_scene_config")
     cold_scene_config = cold_scene_config_raw if isinstance(cold_scene_config_raw, dict) else None
+    trigger_raw = data.get("cold_scene_trigger_ms")
+    interval_raw = data.get("cold_scene_min_interval_ms")
+    trigger_ms = (trigger_raw if isinstance(trigger_raw, int)
+                  and not isinstance(trigger_raw, bool) and trigger_raw >= 0 else 30000)
+    interval_ms = (interval_raw if isinstance(interval_raw, int)
+                   and not isinstance(interval_raw, bool) and interval_raw >= 0 else 60000)
     return SceneConfig(key=key, label=label, bundle_groups=bundle_groups,
                        event_library=library, presets=_load_presets(root, library, key),
                        cold_scene_strategy=cold_scene_strategy,
-                       cold_scene_config=cold_scene_config)
+                       cold_scene_config=cold_scene_config,
+                       cold_scene_trigger_ms=trigger_ms,
+                       cold_scene_min_interval_ms=interval_ms)
 
 
 def load_catalog(config_dir: str | Path) -> SceneCatalog:
@@ -289,7 +318,15 @@ def write_bundle_group_version(config_dir: str | Path, scene_key: str,
                 group["bundle_version"] = bundle_version
                 break
         else:
-            groups.append({"name": group_name, "bundle_version": bundle_version})
+            groups.append({
+                "name": group_name,
+                "bundle_version": bundle_version,
+                "idle_enter": "slide",
+                "transition": {
+                    "type": "camera_switch",
+                    "duration_ms": 300,
+                },
+            })
         scenes[index] = item
         break
     else:

@@ -603,8 +603,9 @@ def create_app(state: AppState | None = None) -> FastAPI:
 
         # SSE 流式响应分支
         if wants_sse and has_agenerate:
-            from starlette.responses import StreamingResponse
             import json as _json
+
+            from starlette.responses import StreamingResponse
 
             async def event_stream():
                 try:
@@ -629,7 +630,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
                                 s.conn, s.registry, s.ports, s.spec, str(s.bundles_dir),
                                 script_objects, batch_id=bid, trigger_source="manual", clock=s.clock,
                                 policy=s.policy)
-                            result = orch.run_batch(ctx)
+                            orch.run_batch(ctx)
                             final_event = {
                                 "type": "done",
                                 "batch_id": bid,
@@ -637,11 +638,14 @@ def create_app(state: AppState | None = None) -> FastAPI:
                             }
                             yield f"data: {_json.dumps(final_event, ensure_ascii=False)}\n\n"
                         except Exception as exc:
-                            yield f"data: {_json.dumps({'type': 'error', 'message': f'pipeline failed: {exc}'}, ensure_ascii=False)}\n\n"
+                            err_payload = {"type": "error", "message": f"pipeline failed: {exc}"}
+                            yield f"data: {_json.dumps(err_payload, ensure_ascii=False)}\n\n"
                 except gen.GenerationError as exc:
-                    yield f"data: {_json.dumps({'type': 'error', 'message': f'generation failed: {exc}'}, ensure_ascii=False)}\n\n"
+                    err_payload = {"type": "error", "message": f"generation failed: {exc}"}
+                    yield f"data: {_json.dumps(err_payload, ensure_ascii=False)}\n\n"
                 except Exception as exc:
-                    yield f"data: {_json.dumps({'type': 'error', 'message': f'unexpected error: {exc}'}, ensure_ascii=False)}\n\n"
+                    err_payload = {"type": "error", "message": f"unexpected error: {exc}"}
+                    yield f"data: {_json.dumps(err_payload, ensure_ascii=False)}\n\n"
 
             return StreamingResponse(event_stream(), media_type="text/event-stream")
 

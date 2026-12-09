@@ -8,11 +8,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-import infra.db as db
 from broadcast_director import dyhub_bridge
-from broadcast_director.compliance_gate import ComplianceGate
-from broadcast_director.state import BState
-from shared_core.policy_config import load_policy
+from broadcast_director.api import WsHub
 from tests import ab_support as S
 
 SECRET = "test-dyhub-secret"
@@ -23,31 +20,6 @@ def _sign(body: bytes) -> dict[str, str]:
     return {"X-DyHub-Signature": "sha256=" + hmac.new(
         SECRET.encode("utf-8"), body, hashlib.sha256,
     ).hexdigest()}
-
-
-def _state(tmp_path: Path) -> BState:
-    policy = load_policy()
-    policy.update({
-        "db_path_b": str(tmp_path / "b.db"),
-        "bundles_dir": str(tmp_path / "bundles"),
-    })
-    indexes = {
-        "by_intent": {"price": ["c1"], "welcome": ["c2"]},
-        "by_role": {"ack": ["c1", "c2"]},
-        "by_topic": {"topic": ["c1", "c2"]},
-        "by_intent_role": {
-            ("price", "ack"): ["c1"], ("welcome", "ack"): ["c2"],
-        },
-        "by_clip_id": {"c1": {"clip_id": "c1"}, "c2": {"clip_id": "c2"}},
-    }
-    return BState(
-        conn=db.setup("B", db_path=str(tmp_path / "b.db")),
-        policy=policy,
-        bundles_dir=tmp_path / "bundles",
-        gate=ComplianceGate(),
-        indexes=indexes,
-        active={"bundle_version": "v-test"},
-    )
 
 
 def _chat(event_id: str = "dyhub-chat-1") -> dict[str, Any]:
@@ -84,6 +56,17 @@ def test_event_field_mapping_and_mirror_detection() -> None:
     })
     gift_fields = dyhub_bridge.to_event_fields(gift)
     assert gift_fields is not None and gift_fields["text"] == "火箭x2"
+    assert gift_fields["intent"] == "user_gift"
+    for etype, expected_intent in (
+        ("member", "user_enter"),
+        ("like", "user_like"),
+        ("gift", "user_gift"),
+        ("follow", "user_follow"),
+    ):
+        sample = _chat(f"dyhub-{etype}-1")
+        sample["type"] = etype
+        mapped = dyhub_bridge.to_event_fields(sample, infer_intent=True)
+        assert mapped is not None and mapped["intent"] == expected_intent
     assert dyhub_bridge.to_event_fields({**gift, "type": "roomStatus"}) is None
     assert dyhub_bridge.to_event_fields({**gift, "id": ""}) is None
     assert dyhub_bridge.is_mirror({**gift, "platform": "livehub"}) is True
@@ -96,39 +79,52 @@ def test_callback_drives_dispatch_and_is_idempotent(
 ) -> None:
     monkeypatch.setenv("DYHUB_INTEGRATION_ENABLED", "true")
     monkeypatch.setenv("DYHUB_CALLBACK_SECRET", SECRET)
-    state = _state(tmp_path)
+    captured: list[dict] = []
+    monkeypatch.setattr(
+        WsHub, "publish",
+        lambda _hub, kind, data: captured.append({"kind": kind, "data": data}),
+    )
     body = json.dumps(_chat()).encode("utf-8")
-    with S.open_b_client(state) as (_app, client):
-        with client.websocket_connect("/ws") as ws:
-            assert json.loads(ws.receive_text())["kind"] == "status"
-            first = S.assert_ok(client.post(
-                "/api/dyhub/callback", content=body,
-                headers={**_sign(body), "Content-Type": "application/json"},
-            ))["data"]
-            assert first["decision"]["played"] == 1
-            assert json.loads(ws.receive_text())["data"]["event_id"] == "dyhub-chat-1"
+    with S.open_configured_bundle_client(
+        tmp_path, monkeypatch, keywords=("welcome", "多少钱"),
+    ) as (state, versions, client):
+        with state.playout_executor.suppress_action_callback():
+            actions = state.scene_controller.on_clip_finished(f"{versions[0]}-opening", "opening")
+        state.playout_executor.execute_actions(actions)
+        captured.clear()
+        first = S.assert_ok(client.post(
+            "/api/dyhub/callback", content=body,
+            headers={**_sign(body), "Content-Type": "application/json"},
+        ))["data"]
+        assert first["decision"]["status"] == "accepted", first["decision"]
+        assert first["decision"]["played"] == 1
+        plays = [f["data"] for f in captured if f["kind"] == "video_play"]
+        assert [f["clip_id"] for f in plays] == [f"{versions[0]}-ending"]
+        assert all(f["event_id"] == "dyhub-chat-1" for f in plays)
 
-            replay = S.assert_ok(client.post(
-                "/api/dyhub/callback", content=body,
-                headers={**_sign(body), "Content-Type": "application/json"},
-            ))["data"]
-            assert replay["replay"] is True
+        captured.clear()
+        replay = S.assert_ok(client.post(
+            "/api/dyhub/callback", content=body,
+            headers={**_sign(body), "Content-Type": "application/json"},
+        ))["data"]
+        assert replay["replay"] is True
+        assert captured == []
 
-            bad = client.post(
-                "/api/dyhub/callback", content=body,
-                headers={"X-DyHub-Signature": "sha256=bad", "Content-Type": "application/json"},
-            )
-            assert bad.json()["code"] == 422
+        bad = client.post(
+            "/api/dyhub/callback", content=body,
+            headers={"X-DyHub-Signature": "sha256=bad", "Content-Type": "application/json"},
+        )
+        assert bad.json()["code"] == 422
 
-            mirror = json.dumps({
-                **_chat("dyhub-mirror-1"),
-                "platform": "livehub", "rawMethod": "livehub.mirror",
-            }).encode("utf-8")
-            skipped = S.assert_ok(client.post(
-                "/api/dyhub/callback", content=mirror,
-                headers={**_sign(mirror), "Content-Type": "application/json"},
-            ))["data"]
-            assert skipped["accepted"] is False and skipped["mirror"] is True
+        mirror = json.dumps({
+            **_chat("dyhub-mirror-1"),
+            "platform": "livehub", "rawMethod": "livehub.mirror",
+        }).encode("utf-8")
+        skipped = S.assert_ok(client.post(
+            "/api/dyhub/callback", content=mirror,
+            headers={**_sign(mirror), "Content-Type": "application/json"},
+        ))["data"]
+        assert skipped["accepted"] is False and skipped["mirror"] is True
     assert S.count(state.conn, "play_event") == 1
 
 
@@ -163,20 +159,30 @@ def test_register_stream_callback_is_idempotent(monkeypatch: Any) -> None:
     assert calls[1][2] is not None and calls[1][2]["roomId"] == ROOM
 
 
-def test_stream_play_links_roomid_to_dyhub(tmp_path: Path, monkeypatch: Any) -> None:
+def test_stream_start_links_roomid_and_play_is_deprecated(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
     rooms: list[str] = []
     monkeypatch.setattr(
         "broadcast_director.dyhub_bridge.register_stream_callback",
         lambda room: (rooms.append(room), (True, "registered"))[1],
     )
     monkeypatch.setattr(
-        "broadcast_director.api.streamer.play",
-        lambda *args, **kwargs: {"accepted": True, "clip_id": "c1"},
+        "broadcast_director.api.streamer.start_streaming",
+        lambda *args, **kwargs: {
+            "accepted": True, "streaming": True,
+            "current_clip": None, "bundle_version": "v-pipe-A",
+        },
     )
-    state = _state(tmp_path)
-    with S.open_b_client(state) as (_app, client):
-        out = S.assert_ok(client.post("/api/stream/play", json={
-            "clip_id": "c1", "room_id": ROOM, "request_id": "stream-dyhub-1",
+    with S.open_configured_bundle_client(tmp_path, monkeypatch) as (_state, _versions, client):
+        legacy = client.post("/api/stream/play", json={
+            "clip_id": "c1", "room_id": ROOM, "request_id": "stream-dyhub-legacy",
+        })
+        assert legacy.status_code == 422
+        assert "deprecated" in legacy.json()["message"]
+
+        out = S.assert_ok(client.post("/api/stream/start", json={
+            "room_id": ROOM, "request_id": "stream-dyhub-1",
         }))["data"]
     assert rooms == [ROOM]
     assert out["dyhub"] == {"registered": True, "reason": "registered"}
@@ -206,9 +212,8 @@ def test_startup_registration_retries_until_dyhub_ready(monkeypatch: Any) -> Non
 
 def test_callback_disabled_by_default(tmp_path: Path, monkeypatch: Any) -> None:
     monkeypatch.delenv("DYHUB_INTEGRATION_ENABLED", raising=False)
-    state = _state(tmp_path)
     body = json.dumps(_chat()).encode("utf-8")
-    with S.open_b_client(state) as (_app, client):
+    with S.open_configured_bundle_client(tmp_path, monkeypatch) as (_state, _versions, client):
         res = client.post(
             "/api/dyhub/callback", content=body,
             headers={**_sign(body), "Content-Type": "application/json"},

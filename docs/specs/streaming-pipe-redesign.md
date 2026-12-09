@@ -1,334 +1,233 @@
 # Spec: Streaming Pipe Redesign — Single Scheduler, Pure Pipe, Mirror Preview
 
-## Problem Statement
+> 状态：已按当前实现同步（2026-12-09）。本文以已落地代码（`PlayoutExecutor` + `PlayoutClock` + `ObsPipeWorker` + 三通道 OBS + 常开 Web 镜像）、已确认决策 D1–D6 和 `tests/integration/test_streaming_pipe_e2e.py` 为准。
+> 历史稿中的“两套调度器 / 前端本地选片 / `/api/stream/play` 仍可用”等描述已经失效，不得作为当前契约依据。
 
-The current System B (Broadcast Director, port 8766) has **two independent scheduling systems** that diverge at runtime:
+## 1. Problem Statement
 
-| Path | Scheduler | Media Output | Clip Selection | Continuity |
-|------|-----------|--------------|----------------|------------|
-| **Event-driven** | SceneController → BundlePlaybackState | OBS + Web preview | Three-layer fallback, keywords, cold scene | ✅ Continuous |
-| **Manual `/api/stream/play`** | **Direct `streamer.play()`** (bypasses SceneController) | OBS only | User-provided clip_id or fallback to last `play_event` | ❌ Stops after one clip |
-| **Web preview (no streaming)** | **Frontend `advancePlayback()` + `pickTransitionClip()`** | Browser `<video>` | Local random/cold-field logic | ❌ Independent, diverges from OBS |
+旧实现把“推流开关”与“选片播放”揉在一起：
 
-**Result**: 
-- User clicks "开始推流" → plays one clip → stops (SceneController never activated, `phase` stays `IDLE`)
-- Web preview plays different clips than OBS when streaming
-- Stopping streaming doesn't stop the scheduler; restarting doesn't resume from scheduler state
-- The "streaming pipe" is not a pipe — it's a second player with its own scheduling logic
+| 路径 | 旧行为 | 问题 |
+|---|---|---|
+| `/api/stream/play` | 直接调用 `streamer.play(clip_id)` | 绕过 `SceneController`，只播一片，调度器仍停在 `IDLE` |
+| Web 预览 | 前端 `advancePlayback` / `pickTransitionClip` / 1s `followObs` 自行选片 | 与 OBS 不同步 |
+| stop/start | 停止标志与续播状态混用 | stop 后守护误重启，restart 从头选片 |
 
-**Architectural violation**: The "start/stop streaming" intent is a **pipe on/off switch**, but the current implementation treats it as **play/stop a specific clip**. The pipe should not decide *what* plays; the single scheduler (SceneController) should.
+目标态：**SceneController 是唯一调度器**；`start/stop` 只是 OBS 推流管道开关；Web 预览只消费 WebSocket 帧。
 
----
+## 2. 目标架构
 
-## Solution
-
-**Single Scheduler + Pure Streaming Pipe + Mirror Preview**
-
-1. **SceneController** is the **only scheduler** — decides *what* plays, *when* to switch, *why* (events, cold scene, keywords, natural end)
-2. **Action Executor** (`_on_action_callback`) translates `ScheduleAction` → `streamer.switch_clip()` / `play_music_clip()` / `duck_music()` — **zero scheduling logic**
-3. **Streaming Pipe** (`POST /api/stream/start`, `POST /api/stream/stop`) — **only** controls OBS `StartStreaming`/`StopStreaming` and scene visibility; **never selects clips**
-4. **Web Preview** — pure WebSocket mirror: receives `play`/`status` frames → renders; **zero local scheduling**
-
-**When streaming starts**: Ensure SceneController is in `MAIN_LOOP` (activate initial bundle if needed), then open pipe.  
-**When streaming stops**: Close pipe; SceneController keeps running in `MAIN_LOOP`.  
-**When streaming restarts**: Open pipe; SceneController continues from current `current_clip_id` position.
-
----
-
-## User Stories
-
-### Core: Streaming Pipe
-1. As an **operator**, I want to click "开始推流" once, so that OBS starts streaming whatever the scheduler is currently playing (or activates the first bundle if none active), and continues indefinitely through the scheduler's logic.
-2. As an **operator**, I want to click "停止推流" to close the output pipe, so that OBS stops streaming but the scheduler keeps running in `MAIN_LOOP` — no clip interruption, no state reset.
-3. As an **operator**, I want to click "开始推流" again after stopping, so that OBS resumes streaming from the scheduler's current clip/position — no manual clip selection, no "pick a clip to start" dialog.
-
-### Core: Single Scheduler Authority
-4. As a **developer**, I want all clip transitions (event-driven, cold scene, natural end, scene switch, bundle rollback) to flow through `SceneController → ScheduleAction → Action Executor`, so there is exactly one place that decides "what plays next".
-5. As a **developer**, I want `streamer.play()` (the old manual entry) removed or repurposed as `force_next_clip` action, so no code path bypasses SceneController.
-6. As an **operator**, I want manual clip override (if needed) to be an explicit `POST /api/stream/force_next {clip_id, reason}` that injects a `play_clip` action into the scheduler, not a direct `streamer` call.
-
-### Core: Mirror Preview (WYSIWYG)
-7. As an **operator**, I want the Web preview to show exactly what OBS is outputting — same clip, same position, same transition timing — so "what I see is what goes live".
-8. As a **developer**, I want the preview to have **zero local scheduling code** (`advancePlayback`, `pickTransitionClip`, `coldFieldTimer`, `queueRef` all removed), so divergence is impossible.
-9. As a **developer**, I want the preview to receive `play` frames on every clip switch and `status` frames (1s cadence) with `streaming`, `current_clip`, `media_cursor_ms`, `media_state`, `bundle_version`, `phase` — so it can mirror faithfully.
-
-### Core: State Continuity
-10. As an **operator**, I want "紧急制动 → SAFE" to stop streaming and show SAFE screen, and "从 SAFE 恢复" to resume streaming from the scheduler's current state — not restart the bundle.
-11. As an **operator**, I want scene switch (`POST /api/scene/switch`) to work identically whether streaming or not — the scheduler handles bundle transition; the pipe just mirrors.
-12. As a **developer**, I want `BundlePlaybackState.phase` to be the source of truth for "where we are in the bundle lifecycle" — pipe start/stop never mutates it.
-
----
-
-## Implementation Decisions
-
-### 1. Module Boundaries (Enforced by Architecture Guards G1–G7)
-
-| Module | Responsibility | Forbidden |
-|--------|----------------|-----------|
-| `SceneController` + `BundlePlaybackState` | **All scheduling decisions**: event handling, cold scene, keywords, natural end, bundle transition | Calling `streamer.*` directly; mutating OBS; knowing RTMP |
-| `_on_action_callback` (Action Executor) | Translating `ScheduleAction` → `streamer` calls; publishing `play` frames | Any `if/else` on clip content, timing, or priority |
-| `Streaming Pipe` (`post_stream_start`, `post_stream_stop`) | `StartStreaming`/`StopStreaming`, scene visibility, `status` frame publish | Calling `switch_clip`/`play_music_clip`; reading bundle manifest |
-| `WebSocket Hub` | Broadcasting `play`/`status`/`alert` frames | Business logic |
-| `ConsoleB.tsx` (Preview) | Rendering `play`/`status` frames; preloading standby | Any `pick*`, `enqueue*`, `advance*`, `coldField*` logic |
-
-### 2. API Contract Changes
-
-#### 2.1 New: `POST /api/stream/start`
-```json
-// Request
-{
-  "request_id": "optional",      // idempotency key
-  "clip_id": "optional",         // force first clip (injects play_clip action)
-  "room_id": "optional"          // DyHub room for callback registration
-}
-
-// Response (envelope)
-{
-  "code": 0,
-  "data": {
-    "accepted": true,
-    "streaming": true,
-    "current_clip": "v-scene-A-main-003",
-    "bundle_version": "v-scene-A-20240101",
-    "phase": "main_loop",
-    "rtmp_endpoint_redacted": "rtmp://.../ <redacted>"
-  },
-  "trace_id": "..."
-}
+```text
+/api/dyhub/callback ─┐
+/api/event          ─┼→ _handle_event → SceneController.handle_user_event / handle_global_event
+                     │                                  ↓ ScheduleAction[]
+PlayoutClock (0.1s) ─┴→ on_clip_finished / 1s check_cold_scene(now_ms) ─┘
+                                                    ↓
+                                   PlayoutExecutor (唯一执行层)
+                                 ↙                              ↘
+                管道 A: WsHub (常开镜像)                管道 B: ObsPipeWorker (OBS 闸门)
+          video_play / audio_play / general_audio         OBS_OFF → OBS_SYNCING → OBS_STREAMING
+          audio_duck / audio_restore / status             双静音视频槽 + BGM/互动独立音频源
+                                ↓
+                      Web Preview 纯镜像 (双<video>+双<audio>)
 ```
-**Logic**:
-1. If `SceneController` has no current bundle → `enter_initial_bundle()` (plays opening + music, phase → `MAIN_LOOP`)
-2. Get current clip from `BundlePlaybackState.context.current_clip_id` (may be `None` if just opened)
-3. Configure OBS sources, set scene to `AI_LIVE`
-4. `StartStreaming` → wait for `outputActive=true`
-5. If `current_clip` exists → `switch_clip(current_clip)` to load it into OBS
-6. Publish `status {streaming: true, current_clip, bundle_version, phase, media_cursor_ms: 0}`
 
-#### 2.2 New: `POST /api/stream/stop`
+- `POST /api/stream/start|stop` 只控制 OBS 推流管道开关（`obs_pipe_state`：`OBS_OFF → OBS_SYNCING → OBS_STREAMING → OBS_OFF`）；不阻塞或暂停调度器与 Web 预览。
+- 所有 clip 切换必须经过 `SceneController → ScheduleAction → PlayoutExecutor.execute_action()`。
+- `stop` 后调度器与 `PlayoutClock` 继续推进；`start` 后按 `PlayoutSnapshot` 游标对齐 OBS 视频与 BGM 通道并推流。
+- `BundlePlaybackState` 状态循环为 `IDLE → OPENING → MAIN_LOOP → ENDING → TRANSITIONING → IDLE`；`current_clip_id` 是调度器侧 clip 真相源。
+
+## 3. 模块边界
+
+| 模块 | 允许 | 禁止 |
+|---|---|---|
+| `SceneController` + `BundlePlaybackState` | 决定播什么、何时切、为何切；产出 `ScheduleAction` | 直接操作 OBS；调用 `streamer.switch_bundle()`；启停推流 |
+| `PlayoutExecutor` + `PlayoutClock` (`playout_executor.py`) | 维护内部时钟与 `PlayoutSnapshot`；无条件广播管道 A（Web）；按 `obs_pipe_state` 异步投递管道 B（OBS） | 自行选片；因 OBS 关闭停播 |
+| `streamer` (`start_streaming` / `stop_streaming` / `switch_clip` / `apply_transition`) | 执行 OBS 三通道操作（双静音视频槽 + BGM/互动独立音频源）与推流开关 | 二次节流/打断拦截；选片；隐式 `StartStream` |
+| `WsHub` | 线程安全广播 `video_play`/`audio_play`/`general_audio`/`audio_duck`/`audio_restore`/`status`/`alert` | 业务逻辑 |
+| `ConsoleB.tsx` | 常开镜像消费 WS 帧（双静音 `<video>` + 双 `<audio>`）；受 `compliance_state` 暂停 | 本地选片、轮询 OBS、因 `OBS_OFF` 暂停预览 |
+
+`obs_transition` 由 `PlayoutExecutor` 接线至 `streamer.apply_transition()`（可选触发 BGM 淡出与 Web `audio_duck`），随后执行 `switch_bundle` 激活目标 bundle。
+
+## 4. 已确认决策
+
+| 决策 | 落地状态 |
+|---|---|
+| D1 `/api/stream/play` 保留 422 硬废弃，旧 UI 迁到 `start`/`force_next` | 已落地 |
+| D2 `StreamStartRequest` 移除 `clip_id`；人工干预只走 `force_next` | 已落地 |
+| D3 全局音频只发一个 `play_general_audio` action，非阻塞，无重复 duck/restore | 已落地 |
+| D4 `WsHub.publish` 保留外层 `ts`；`reason` 扩展待落地，见 §6.3 | 部分落地 |
+| D5 `BundlePlaybackState.current_clip_id` 为直接字段，不引入 context | 已落地 |
+| D6 `config/scenes.json` 是冷场策略与阈值唯一来源，manifest 仅回退 | 已落地 |
+
+## 5. 验收标准 P1–P4
+
+### P1 单一调度器
+
+- 真实直播事件（`/api/dyhub/callback`）与 Web 模拟事件（`/api/event`）共用 `_handle_event`。
+- 事件路径调用 `SceneController.handle_user_event()`，全局音频调用 `handle_global_event()`；事件路径不再主动触发冷场。
+- 自然结束按 clip 身份分派：music 不重复触发冷场；ending 忽略；`MAIN_LOOP` 主片调 `on_main_clip_ended()`。
+- 场景切换产出 `switch_bundle` action；`SceneController.switch_to_bundle()` 是唯一 bundle 激活路径。
+- executor 禁止调用 `streamer.switch_bundle()`；禁止新增 `ScheduleAction.type`。
+
+### P2 纯管道流
+
+- `StreamStartRequest` 仅允许 `request_id` / `room_id`，`extra="forbid"`；传 `clip_id` 会被 422 拒绝。
+- `post_stream_start` 先 `_ensure_scheduler_active()`，再打开 OBS 管道；`phase` 由调度器状态机提供，不在 streamer 中硬编码。
+- `post_stream_stop` 调 `streamer.stop_streaming()`，置 `_RUNTIME.user_stopped=True`，不清 `_RUNTIME.current_clip`，不置 `manual_stop`。
+- `supervise()` 同时尊重 `manual_stop` 与 `user_stopped`；`watch_media()` 的调度续播只看 `manual_stop`。
+- 场景未配置时 `/api/stream/start` 返回 422 `scene not configured`，前端禁用开始按钮。
+
+### P3 单帧与双驱动
+
+- 一次事件产生的每个 clip 切换恰好一帧 `play`；`event_id` 取 `evt.dedup_id`，前端据此标记事件。
+- 事件级 `request_id` 通过 `state._action_request_id` 注入 executor；不需要在 `decide()` 内二次发帧。
+- `play_general_audio` 不进 `_action_collector`、不发 `play` 帧，避免前端收到 `general:*` 播放帧。
+- 1s 常驻 tick 是冷场唯一触发入口；它先调 `SceneController.check_cold_scene()`，不依赖 `streaming`。
+- tick 使用现有 `threading.Event` + daemon Thread + `finally` 中 `set()` / `join(timeout=1.0)` 模式。
+
+### P4 Web 纯镜像
+
+- `ConsoleB.tsx` 无 1s `followObs`、无 `obs.follow`、无 `outPose()` 本地预选、无 baseline/scene.switch/event.play/recover/manual 的 `playClip()` 直调。
+- `video_play` / `audio_play` / `general_audio` / `audio_duck` / `audio_restore` / `status` 帧驱动双静音 `<video>` 与双 `<audio>`（BGM / 互动音频）常开镜像；推流开关仅控制 OBS 管道，不暂停 Web 预览（仅 `compliance_state !== "AI_LIVE"` 时暂停）。
+- 推流启停按钮绑定 `stream?.obs_pipe_enabled ?? stream?.streaming`；点击解锁音频同时解锁 BGM 与互动 `<audio>`。
+- `src/console/pages/dist` 已随 TSX 变化重建；生产页面由该目录提供。
+
+## 6. API 与帧契约
+
+### 6.1 Streaming Pipe API
+
+`POST /api/stream/start`
+
 ```json
-// Request
+{ "request_id": "optional", "room_id": "optional" }
+```
+
+- 成功：返回 streamer 结果，附加 `phase` 与 `dyhub` 注册结果，并发布 `status` 帧。
+- 失败：场景未配置 → 422 `scene not configured`；调度器无可用 bundle → 400；OBS 拒绝 → 422。
+
+`POST /api/stream/stop`
+
+```json
 { "request_id": "optional" }
-
-// Response
-{
-  "code": 0,
-  "data": { "streaming": false, "stopped": true },
-  "trace_id": "..."
-}
 ```
-**Logic**:
-1. `StopStreaming` → wait for `outputActive=false`
-2. Publish `status {streaming: false}`
-3. **Do not** call `streamer.stop()` (which clears `current_clip`, `manual_stop=true`)
-4. SceneController continues in `MAIN_LOOP`
 
-#### 2.3 Deprecated: `POST /api/stream/play`
-- **Keep for backward compatibility** with 422 if called with `clip_id` (legacy clients)
-- Internal behavior: redirect to `start` + optional `force_next_clip` action
-- **New clients must use `start`**
+返回 `{"streaming": false, "stopped": false|true}` 并发布 `status` 帧。
 
-#### 2.4 New: `POST /api/stream/force_next` (Optional, P2)
+`POST /api/stream/force_next`
+
 ```json
-// Request
-{ "clip_id": "v-scene-A-main-007", "reason": "manual_override", "request_id": "..." }
-
-// Response
-{ "code": 0, "data": { "accepted": true, "action": "play_clip", "clip_id": "..." } }
+{ "clip_id": "required", "reason": "manual_override", "request_id": "optional" }
 ```
-**Logic**: Inject `ScheduleAction(type="play_clip", clip_id=..., request_id=...)` into current machine's action queue via `_on_action_callback`.
 
-#### 2.5 WebSocket Frame Contracts (Strict)
+向当前 machine 注入 `ScheduleAction(type="play_clip", clip_id=..., muted=True, request_id=...)`。
 
-**`play` frame** — emitted on **every** clip transition (including opening, music, main, ending, general_audio):
+`POST /api/stream/play`：固定返回 422 `deprecated: use POST /api/stream/start instead (streaming pipe redesign)`；不再有隐式选片兜底。
+
+Console shell（8765）把 `/api/stream/start`、`/api/stream/stop`、`/api/stream/force_next`、`/api/stream/play` 均代理到 B（8766）。
+
+### 6.2 ScheduleAction
+
+`type` 是 `Literal` 的 8 个值：
+
+```text
+play_clip | play_music | queue_ending | duck_music | restore_music |
+play_general_audio | obs_transition | switch_bundle
+```
+
+字段包括 `clip_id`、`muted`、`is_music`、`loop`、`fade_in`、`fade_out`、`transition`、`target_bundle`、`duck_db`、`event_type`、`request_id`。
+
+### 6.3 WebSocket 帧
+
+`WsHub.publish(kind, data)` 统一在**外层**附加 `ts`（毫秒epoch）；`data` 内不再重复放 `ts`。前端 `PlaybackFrame` 只消费 `kind` 与 `data`，忽略外层 `ts`。
+
+**`play` 帧**（每个 clip 切换恰好一帧）：
+
 ```json
 {
   "kind": "play",
+  "ts": 1704067200000,
   "data": {
-    "clip_id": "v-scene-A-main-003",
+    "clip_id": "v-scene-main-003",
+    "room_id": "default",
     "event_id": "evt-123",
-    "bundle_version": "v-scene-A-20240101",
-    "reason": "main_loop|event|cold|manual_override|scene_switch|opening|music|ending|general_audio",
-    "ts": 1704067200000
-  },
-  "ts": 1704067200000
-}
-```
-
-**`status` frame** — emitted on streaming state change + **1s cadence** while streaming:
-```json
-{
-  "kind": "status",
-  "data": {
-    "streaming": true,
-    "mode": "live",
-    "current_clip": "v-scene-A-main-003",
-    "media_cursor_ms": 1500,
-    "media_state": "PLAYING",
-    "bundle_version": "v-scene-A-20240101",
-    "phase": "main_loop",
-    "rtmp_endpoint_redacted": "rtmp://.../ <redacted>",
-    "started_at_ms": 1704067200000,
-    "restart_count": 0
-  },
-  "ts": 1704067200000
-}
-```
-
-**`alert` frame** — errors, throttling, degraded:
-```json
-{
-  "kind": "alert",
-  "data": {
-    "kind": "switch_throttled|ai_label_missing|obs_disconnected|...",
-    "message": "...",
-    "ts": 1704067200000
+    "bundle_version": "v-scene-20240101",
+    "reason": "main_loop"
   }
 }
 ```
 
-### 3. SceneController / BundlePlaybackState — No Changes to State Machine
+当前 `reason` 实际由 `execute_action()` 生成：
 
-The existing state machine in `bundle_playback_state.py` is correct:
-- `IDLE → OPENING (play opening + play music) → MAIN_LOOP → ENDING (play ending) → TRANSITIONING → next bundle OPENING`
-- `on_main_clip_ended()` → random/sequential next main clip
-- `check_cold_scene_trigger()` → music remaining ≤ threshold → `on_cold_scene_trigger()` → `switch_bundle`
-- `on_user_event()` → keyword match → `request_switch` → `switch_bundle`
-- `on_global_event()` → `duck_music` + `play_general_audio` + `restore_music` (no video switch)
+| 值 | 触发 |
+|---|---|
+| `ending` | `queue_ending` |
+| `music` | `play_music` |
+| `opening` | 当前 machine phase 为 `opening` 时的 clip 动作 |
+| `main_loop` | 其余 clip 动作，包括 `force_next` 与自然续播 |
 
-**Only requirement**: Ensure `_on_action_callback` publishes `play` frame for **every** `play_clip`/`play_music`/`queue_ending` action (already implemented in recent fixes).
+> **D4 已知差距（按当前代码记录）**：`event` / `cold` / `manual`（以及 `manual_override`）目前只作为调度触发原因、请求字段或内部参数存在，未透传到 `play.data.reason`；用户已确认本次按当前代码写规格，不把这三个值写成已发帧值。
 
-### 4. Action Executor (`_on_action_callback`) — Publishing Contract
+**`status` 帧**（状态变化时立即发布；推流中每秒一次）：
 
-Every action that results in a clip change **must** publish `play` frame:
-
-```python
-# play_clip, play_music, queue_ending → after streamer.switch_clip() succeeds:
-hub.publish("play", {
-    "clip_id": action.clip_id,
-    "room_id": "default",
-    "event_id": action.request_id or f"auto-{wall_ms()}",
-    "bundle_version": current_bundle_version,
-    "reason": action.type,  # or more specific: "main_loop", "event", "cold", etc.
-})
+```json
+{
+  "kind": "status",
+  "ts": 1704067200000,
+  "data": {
+    "streaming": true,
+    "mode": "live",
+    "current_clip": "v-scene-main-003",
+    "media_cursor_ms": 1500,
+    "media_state": "PLAYING",
+    "bundle_version": "v-scene-20240101",
+    "phase": "main_loop",
+    "rtmp_endpoint_redacted": "rtmp://... <redacted>",
+    "started_at_ms": 1704067200000,
+    "restart_count": 0
+  }
+}
 ```
 
-### 5. Streaming Pipe Implementation (`streamer.py`)
+**`alert` 帧**：用于 action 失败、`obs_transition_unhandled`、审计降级等；不得用 `{"accepted": true}` 代替真实执行。
 
-Add two new functions (no scheduling logic):
+## 7. E2E 场景（帧级）
 
-```python
-def start_streaming(
-    first_clip_id: Optional[str],
-    bundles_dir: Path,
-    active: dict,
-    request_id: str,
-) -> dict:
-    """
-    Pure pipe: configure OBS + StartStreaming + load first clip.
-    Does NOT decide what to play next.
-    """
-    # 1. Configure OBS sources, set scene AI_LIVE
-    # 2. StartStreaming → wait outputActive=true
-    # 3. If first_clip_id: switch_clip(first_clip_id) [muted per manifest]
-    # 4. Return {accepted, streaming: true, current_clip, ...}
+唯一验收文件：`tests/integration/test_streaming_pipe_e2e.py`。使用真实 lifespan + `TestClient` + `SceneController` + `ActionExecutor` + `WsHub`，OBS 用 mock，不依赖 Playwright（web 无该依赖）。
 
-def stop_streaming(request_id: str) -> dict:
-    """
-    Pure pipe: StopStreaming.
-    Does NOT clear scheduler state.
-    """
-    # 1. StopStreaming → wait outputActive=false
-    # 2. Return {streaming: false, stopped: true}
+1. **冷启动** — `/api/stream/start` → OBS streaming，SceneController `MAIN_LOOP`；`play` 帧依次为 opening/music/main。
+2. **stop / resume** — stop 后 OBS stopped、调度仍 `MAIN_LOOP`、`user_stopped=True`；6s 不自动重开；再次 start 后 `user_stopped=False` 并从当前 clip 续播。
+3. **事件单帧（双入口）** — `/api/event` 与 `/api/dyhub/callback` 均返回 `decision.status == "accepted"`；每个入口只产生对应的一帧 `play`，`event_id` 与请求 id 一致。
+4. **冷 tick 切 bundle** — 音乐剩余低于阈值 → 1s tick → `switch_bundle` action → 新 bundle 的 opening/music `play` 帧；触发入口只有 tick。
+5. **force_next** — 注入 `play_clip` action → 恰好一帧 `play`，`clip_id` 与 `event_id` 匹配请求。
+
+预览镜像验证按 issue 13 降级为帧级断言：后端 `play`/`status` 帧已覆盖；浏览器级 WYSIWYG 未自动化。
+
+## 8. 冷场策略与全局音频
+
+- `config/scenes.json` 中每个场景的 `cold_scene_strategy`、`cold_scene_config`、`cold_scene_trigger_ms`、`cold_scene_min_interval_ms` 是唯一来源；manifest 值仅作回退。
+- `SceneConfig` 解析并暴露这些字段；热更新写回 `config/scenes.json` 后重载 catalog。
+- `check_cold_scene()` 由 1s tick 唯一调用；事件路径不再检查冷场，music 自然结束也不重复触发。
+- `BundlePlaybackState.on_global_event()` 仅在 `OPENING` / `MAIN_LOOP` 活跃态产出单个 `play_general_audio` action；`PlayoutExecutor` 同步广播 `general_audio` + `audio_duck` 帧并异步投递 OBS 独立音频源，到期后由 `PlayoutClock` 双路发 `audio_restore` 恢复 BGM 音量（不再依赖 OBS `MEDIA_ENDED`）。
+
+## 9. 验证状态
+
+```bash
+PYTHONPATH=src .venv/bin/python -m pytest tests/integration/test_streaming_pipe_e2e.py -q
+# 5 passed, 1 warning in 0.36s
+
+PYTHONPATH=src .venv/bin/python scripts/guard_all.py
+# RESULT: ALL PASS
+
+npx tsc --noEmit -p web/tsconfig.json
+# exit 0
+
+npm run build
+# success -> src/console/pages/dist/assets/index-CIwZpi6L.js
 ```
 
-**Removed from `streamer.play()`**: RTMP config, scene switch, streaming start logic — moved to `start_streaming`.  
-**`streamer.play()`**: Deprecated / repurposed as internal helper for `start_streaming` first clip load.
+测试债清理后全量测试已全绿：`599 passed, 103 skipped, 1 warning in 6.05s`。跳过项均为真实后端/真机条件未配置时的显式 skip，不作通过声明。E2E 文件单独 ruff 检查通过；全仓 ruff 仍有 286 条历史错误，本次改动未新增 lint 错误。
 
-### 6. Frontend (ConsoleB.tsx) — Pure Mirror
+## 10. Out of Scope
 
-**Delete entirely**:
-- `advancePlayback()`, `pickTransitionClip()`, `pickColdFieldClip()`, `shouldTriggerColdField()`
-- `enqueuePending()`, `enqueuePlay()`, `queueRef`, `lastDispatchAtRef`
-- Cold field timer `useEffect` (1000ms interval)
-- Manual clip dropdown `onChange` → `playClip()` (replace with preload-only)
-
-**Keep / Add**:
-- `playClip(clipId, reason)` — loads clip into standby video, switches on `canplay`
-- WebSocket handler for `play` frame → `playClip(data.clip_id, 'mirror')`
-- WebSocket handler for `status` frame:
-  - `streaming === true` + `current_clip !== currentClipIdRef.current` → `playClip(data.current_clip, 'sync')`
-  - `streaming === false` → pause active video, show "推流未开始" overlay
-- `preloadNextClip(clipId)` — loads into standby video (performance only)
-- UI: "开始推流" → `POST /api/stream/start`; "停止推流" → `POST /api/stream/stop`
-
-**Preview media endpoint**: Unchanged (`/api/preview/{clip_id}` with Range 206/416, zero upstream calls per D-B6).
-
-### 7. Seams for Testing (Highest Possible)
-
-| Seam | Test Approach |
-|------|---------------|
-| **SceneController → ScheduleAction** | Unit test: `on_user_event` with keyword match → emits `switch_bundle` action; `on_main_clip_ended` → emits `play_clip` with correct `clip_id` from `main_clip_ids` |
-| **Action Executor → streamer** | Mock `streamer.switch_clip`/`play_music_clip`; verify called with correct args for each `ScheduleAction.type`; verify `hub.publish("play", ...)` called with correct payload |
-| **Streaming Pipe** | Integration: `start_streaming` with active bundle in `MAIN_LOOP` → OBS `StartStreaming` called, `switch_clip` called with current clip; `stop_streaming` → OBS `StopStreaming` called, no `switch_clip` |
-| **WebSocket Frames** | Contract test: every clip transition in SceneController produces `play` frame with required fields; `status` frame 1s cadence includes `streaming`, `current_clip`, `media_cursor_ms`, `bundle_version`, `phase` |
-| **Preview Mirror** | E2E (Playwright): start streaming → verify preview plays same clip as OBS (compare `current_clip`); clip transition → both switch within 100ms; stop streaming → preview pauses; restart → preview resumes same clip |
-
-**Existing test infrastructure to reuse**:
-- `tests/test_bundle_state_machine.py` — extend for action emission verification
-- `tests/test_smooth_transition.py` — extend for pipe start/stop
-- `tests/unit/test_ws_play_log.py` — extend for frame contract
-- `tests/smoke_test_b.py` — add streaming pipe smoke tests
-
----
-
-## Testing Decisions
-
-1. **Test external behavior only** — no mocking internal state transitions; verify emitted frames, OBS calls, scheduler state
-2. **Highest seam**: SceneController action emission → Action Executor mock → WebSocket frame capture
-3. **Property-based**: For any clip transition, `play` frame emitted exactly once with matching `clip_id` and `bundle_version`
-4. **Regression**: Existing 295 passed / 103 skipped must stay green; D1/D2/D3 regression tests remain
-5. **REAL_VERIFY**: RV-01~20 true-machine tests remain OPEN (not in CI); this spec adds streaming pipe verification to manual runbook
-
----
-
-## Out of Scope
-
-- **DyHub integration** — unchanged (separate process, port 8757)
-- **Content Factory (System A)** — unchanged (port 8767)
-- **Compliance gate / SAFE state** — unchanged (emergency_stop/recover still work; pipe start/stop respects SAFE)
-- **Bundle import/rollback** — unchanged
-- **Scene configuration (cold scene strategy, keywords)** — unchanged
-- **General Audio / ducking** — unchanged (handled by SceneController `on_global_event`)
-- **AI label / XMP / audit** — unchanged
-- **Dry-run removal** — already done (per 00 §1.7)
-
----
-
-## Further Notes
-
-### Migration Path (Backward Compatible)
-1. **Phase 1**: Add `start_streaming`/`stop_streaming` in `streamer.py`; add `post_stream_start`/`post_stream_stop` in `api.py`; keep `post_stream_play` working
-2. **Phase 2**: Wire `_ensure_scheduler_active` in `post_stream_start`; verify SceneController enters `MAIN_LOOP` before pipe opens
-3. **Phase 3**: Frontend — delete all local scheduling, wire `start`/`stop` buttons, implement `play`/`status` mirror
-4. **Phase 4**: Deprecate `post_stream_play` (return 422 with migration hint); add `force_next` if needed
-
-### Risk Mitigation
-| Risk | Mitigation |
-|------|------------|
-| SceneController not in `MAIN_LOOP` when pipe starts | `_ensure_scheduler_active` calls `enter_initial_bundle()` synchronously before `start_streaming` |
-| Clip already playing in OBS when pipe starts | `start_streaming` loads `current_clip_id` into OBS via `switch_clip`; dual-buffer ensures seamless |
-| Preview position drift | `status` frame 1s cadence with `media_cursor_ms`; preview `syncObsPosition` corrects on each frame |
-| `streamer.play()` callers (tests, legacy) | Keep `streamer.play()` as private helper `_play_first_clip()` called by `start_streaming`; mark deprecated |
-
-### Architecture Guard Compliance
-- **G1**: No new `subprocess`/`network` in `shared_core` — pipe uses existing `streamer` OBS client
-- **G2**: No `torch`/`generative` in `broadcast_director` — unchanged
-- **G3**: Import DAG — new functions only in `streamer` and `api`; no cycles
-- **G4**: T-13 label last write — pipe doesn't touch media files
-- **G5**: Identity columns NOT NULL — no schema change
-- **G6**: `ai_label_required=false` rejected — unchanged
-- **G7**: ASCII directories — no new directories
-
----
-
-**Status**: Ready for implementation. Next step: break into 4 PRs per migration path above.
+DyHub 进程本身、System A、合规闸门/SAFE 终态、bundle 导入/回滚、AI 标签/XMP、数据库 schema 均不在本规格改动范围。本文不恢复历史 docs 树，也不把 `.scratch/` 中已作废的中间态分析作为依据。
