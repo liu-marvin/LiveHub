@@ -190,11 +190,14 @@ def _load_presets(root: Path, library: str | None, scene_key: str) -> tuple[Even
         text = entry.get("text")
         if not isinstance(text, str):
             raise ValueError(f"{context}.text must be a string")
+        intent = entry.get("intent")
+        if not isinstance(intent, str):
+            raise ValueError(f"{context}.intent must be a string")
         presets.append(EventPreset(
             key=_require_str(entry, "key", context),
             label=_require_str(entry, "label", context),
             text=text,
-            intent=_require_str(entry, "intent", context),
+            intent=intent.strip(),
         ))
     return tuple(presets)
 

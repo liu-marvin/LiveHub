@@ -1,10 +1,11 @@
 {
   "scene": "talent",
   "presets": [
-    { "key": "enter", "label": "新用户进场", "text": "你好，刚进来", "intent": "greeting" },
-    { "key": "request", "label": "点歌点曲", "text": "能唱一首吗？", "intent": "feature" },
-    { "key": "applause", "label": "观众打赏", "text": "谢谢支持", "intent": "thanks" },
-    { "key": "repeat", "label": "再来一遍", "text": "再说一遍", "intent": "repeat" },
-    { "key": "chat", "label": "观众闲聊", "text": "最近怎么样", "intent": "general" }
+    { "key": "enter", "label": "用户进场", "text": "欢迎新朋友来到直播间", "intent": "user_enter" },
+    { "key": "like", "label": "用户点赞", "text": "点赞支持", "intent": "user_like" },
+    { "key": "gift", "label": "用户刷礼物", "text": "送出玫瑰x1", "intent": "user_gift" },
+    { "key": "share", "label": "用户分享直播间", "text": "分享了直播间", "intent": "user_share" },
+    { "key": "follow", "label": "用户关注", "text": "关注了主播", "intent": "user_follow" },
+    { "key": "chat", "label": "弹幕关键词匹配", "text": "来一段舞蹈", "intent": "" }
   ]
 }

@@ -167,6 +167,7 @@ export interface EventPayload {
   room_id?: string;
   product_id?: string;
   trigger_phrase?: string;
+  value?: number;
 }
 
 export interface AuditRow {

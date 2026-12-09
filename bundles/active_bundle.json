@@ -1,7 +1,7 @@
 {
-  "activated_at_ms": 1796833313201,
-  "bundle_version": "v-talentda-aab9cdd5684e",
-  "content_sha256": "4f43ea9351b3780cc459c96cb66c691f5fdb5af738881936806560c2e38f5113",
+  "activated_at_ms": 1796835542311,
+  "bundle_version": "v-talent-zenmeshuowobuaini-20261209201419",
+  "content_sha256": "7ccc4d00d0fa0635c969a123e5ab2dd53a7b057b916fa38e01e7e1b3fe529ed0",
   "env": "LIVE",
   "extra": {
     "bundle_versions": [
@@ -11,6 +11,6 @@
     ],
     "scene": "talent"
   },
-  "prev_version": "v-talent-qiansi_xi-20261206181254",
+  "prev_version": "v-talentda-aab9cdd5684e",
   "state": "active"
 }

@@ -35,6 +35,7 @@ function filterBySku(clips: PreviewClip[], sku: string): PreviewClip[] {
 interface EventDecision {
   clips?: string[];
   played?: number;
+  general_audio?: boolean;
   status?: string;
   reason?: string | null;
   product_id?: string | null;
@@ -151,8 +152,37 @@ const KIND_LABEL: Record<string, string> = {
   follow: '关注',
   like: '点赞',
   gift: '礼物',
+  share: '分享',
   timer: '冷场',
 };
+
+// 与服务端调度中心权威支持事件一致（api.py intent_to_trigger + on_user_event 关键词切场）
+const DEFAULT_EVENT_PRESETS: ReadonlyArray<SceneEventPreset> = [
+  { key: 'enter', label: '用户进场', text: '欢迎新朋友来到直播间', intent: 'user_enter' },
+  { key: 'like', label: '用户点赞', text: '点赞支持', intent: 'user_like' },
+  { key: 'gift', label: '用户刷礼物', text: '送出玫瑰x1', intent: 'user_gift' },
+  { key: 'share', label: '用户分享直播间', text: '分享了直播间', intent: 'user_share' },
+  { key: 'follow', label: '用户关注', text: '关注了主播', intent: 'user_follow' },
+  { key: 'chat', label: '弹幕关键词匹配', text: '来一段舞蹈', intent: '' },
+];
+
+const GLOBAL_AUDIO_INTENTS = new Set([
+  'user_enter',
+  'user_like',
+  'user_gift',
+  'user_share',
+  'user_follow',
+]);
+
+function defaultValueForIntent(intent: string): string {
+  if (intent === 'user_like') return '10';
+  if (intent === 'user_gift') return '1';
+  return '';
+}
+
+function resolveScenePresets(events: SceneEventPreset[] | undefined): SceneEventPreset[] {
+  return events && events.length > 0 ? events : [...DEFAULT_EVENT_PRESETS];
+}
 
 const FAILED_DECISIONS = new Set([
   'unmatched', 'ignored', 'rejected', 'degraded', 'throttled',
@@ -295,9 +325,10 @@ export function ConsoleB({
   const [stream, setStream] = useState<ModeSnapshot | null>(null);
   const [index, setIndex] = useState<PreviewIndex | null>(null);
   const [clipId, setClipId] = useState('');
-  const [eventText, setEventText] = useState('多少钱？');
-  const [eventKind, setEventKind] = useState('chat');
-  const [eventIntent, setEventIntent] = useState('price');
+  const [eventText, setEventText] = useState('欢迎新朋友来到直播间');
+  const [eventKind, setEventKind] = useState('enter');
+  const [eventIntent, setEventIntent] = useState('user_enter');
+  const [eventValue, setEventValue] = useState('');
   const [skuFilter, setSkuFilter] = useState('');
   const [triggerPhrase, setTriggerPhrase] = useState('');
   const [logs, setLogs] = useState<PlayLogEntry[]>([]);
@@ -374,10 +405,11 @@ export function ConsoleB({
     const clips = decision?.clips ?? [];
     const status = decision?.status ?? '';
     const failed = FAILED_DECISIONS.has(status);
-    // 保留具体失败状态用于显示，throttled 单独展示
+    const generalAudioTriggered = decision?.general_audio === true;
+    // 保留具体失败状态用于显示，throttled 单独展示；命中通用互动音频时立即标为播放中
     const displayStatus: TimelineStatus = failed
       ? (status === 'throttled' ? 'throttled' : 'unmatched')
-      : (clips.length > 0 ? 'queued' : 'pending');
+      : (clips.length > 0 ? 'queued' : (generalAudioTriggered ? 'playing' : 'pending'));
     setLiveItems((current) => [{
       id: payload.event_id,
       kind: payload.kind,
@@ -386,7 +418,9 @@ export function ConsoleB({
       at: Date.now(),
       source: '模拟',
       scheduled: failed ? '' : (clips[0] ?? ''),
-      note: failed ? (decision?.reason ?? '未命中规则') : '',
+      note: failed
+        ? (decision?.reason ?? '未命中规则')
+        : (generalAudioTriggered && clips.length === 0 ? '通用互动音频已触发' : ''),
       status: displayStatus,
     }, ...current].slice(0, 50));
   }, []);
@@ -733,6 +767,7 @@ export function ConsoleB({
   const applyIntent = useCallback((intent: string) => {
     const preset = presets.find((item) => item.intent === intent);
     setEventIntent(intent);
+    setEventValue(defaultValueForIntent(intent));
     if (preset) {
       setEventText(preset.text);
       setEventKind(preset.key);
@@ -754,15 +789,17 @@ export function ConsoleB({
         const catalog = await get<SceneCatalog>('/api/scenes');
         if (!alive) return;
         const active = catalog.scenes.find((scene) => scene.key === catalog.current_scene);
+        const activePresets = resolveScenePresets(active?.events);
         setScenes(catalog.scenes);
         setCurrentScene(catalog.current_scene);
-        setPresets(active?.events ?? []);
+        setPresets(activePresets);
         sceneConfiguredRef.current = active?.configured ?? false;
-        const first = active?.events[0];
+        const first = activePresets[0];
         if (first) {
           setEventIntent(first.intent);
           setEventText(first.text);
           setEventKind(first.key);
+          setEventValue(defaultValueForIntent(first.intent));
         }
       } catch (caught) {
         if (alive) setError(caught instanceof ApiError ? caught.message : String(caught));
@@ -1122,12 +1159,14 @@ export function ConsoleB({
             bundle_versions: result.bundle_versions,
             configured: result.configured, events: result.events }
         : scene));
+      const nextPresets = resolveScenePresets(result.events);
       setCurrentScene(result.scene);
-      setPresets(result.events);
-      const first = result.events[0];
+      setPresets(nextPresets);
+      const first = nextPresets[0];
       setEventIntent(first?.intent ?? '');
       setEventText(first?.text ?? '');
       setEventKind(first?.key ?? 'chat');
+      setEventValue(defaultValueForIntent(first?.intent ?? ''));
       await refresh();
       await refreshColdSceneConfig();
       const versions = result.bundle_versions?.length ? result.bundle_versions.join(', ') : (result.primary_bundle_version ?? '未配置资源');
@@ -1147,14 +1186,21 @@ export function ConsoleB({
     setBusy(true);
     setError('');
     try {
+      const targetIntent = preset ? preset.intent : eventIntent;
+      const targetText = preset ? preset.text : eventText;
+      const rawValue = preset ? defaultValueForIntent(preset.intent) : eventValue.trim();
+      const parsedValue = rawValue !== '' && /^\d+$/.test(rawValue) ? Number(rawValue) : undefined;
+      const resolvedTrigger = triggerPhrase.trim()
+        || (preset && !GLOBAL_AUDIO_INTENTS.has(preset.intent) ? preset.text : undefined);
       const payload: EventPayload = {
         source: 'console',
         kind: preset?.key ?? eventKind,
         event_id: `web-evt-${Date.now()}`,
-        text: preset ? preset.text : eventText,
-        intent: preset ? preset.intent : eventIntent,
+        text: targetText,
+        intent: targetIntent || undefined,
         product_id: skuFilter || undefined,
-        trigger_phrase: triggerPhrase.trim() || (preset ? preset.text : undefined),
+        trigger_phrase: resolvedTrigger,
+        ...(parsedValue !== undefined ? { value: parsedValue } : {}),
       };
       const data = await post<EventResult>('/api/event', payload);
       appendLog({ type: 'event.sent', message: JSON.stringify(data), at: Date.now() });
@@ -1659,11 +1705,26 @@ export function ConsoleB({
               <label htmlFor="event-intent">意图</label>
               <select id="event-intent" value={eventIntent} onChange={(e) => applyIntent(e.target.value)}>
                 {presets.map((preset, index) => (
-                  <option key={`${preset.intent}-${index}`} value={preset.intent}>
-                    {preset.label} · {preset.intent}
+                  <option key={`${preset.key}-${preset.intent}-${index}`} value={preset.intent}>
+                    {preset.intent ? `${preset.label} · ${preset.intent}` : `无意图（关键词匹配）· ${preset.key}`}
                   </option>
                 ))}
+                {!presets.some((preset) => preset.intent === '') ? (
+                  <option value="">无意图（关键词匹配）· chat</option>
+                ) : null}
               </select>
+            </div>
+            <div className="field">
+              <label htmlFor="event-value">数量（value，可选）</label>
+              <input
+                id="event-value"
+                type="number"
+                min={0}
+                step={1}
+                value={eventValue}
+                placeholder={eventIntent === 'user_like' ? '10（达到累计点赞阈值）' : eventIntent === 'user_gift' ? '1（礼物数量/钻石值）' : '可选，非负整数'}
+                onChange={(e) => setEventValue(e.target.value)}
+              />
             </div>
           <div className="actions">
               <button className="btn primary" type="button" disabled={busy} onClick={() => void sendEvent()}>发送事件</button>
