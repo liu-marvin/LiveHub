@@ -214,3 +214,202 @@ def test_callback_disabled_by_default(tmp_path: Path, monkeypatch: Any) -> None:
             headers={**_sign(body), "Content-Type": "application/json"},
         )
         assert res.json()["code"] == 503
+
+
+def test_register_stream_callback_replace_stale_cleans_old_room_webhooks(
+    monkeypatch: Any,
+) -> None:
+    callback = "http://127.0.0.1:8766/api/dyhub/callback"
+    other_url = "http://127.0.0.1:9999/other/hook"
+    new_room = "899241918838"
+    monkeypatch.setenv("DYHUB_INTEGRATION_ENABLED", "true")
+    monkeypatch.setenv("DYHUB_CALLBACK_SECRET", SECRET)
+    monkeypatch.setenv("DYHUB_CALLBACK_URL", callback)
+    calls: list[tuple[str, str, dict[str, object] | None]] = []
+
+    def fake(
+        method: str, path: str, body: dict[str, object] | None = None,
+    ) -> tuple[int, dict[str, object]]:
+        calls.append((method, path, body))
+        if method == "GET":
+            return 200, {
+                "webhooks": [
+                    {"id": "wh_old_1", "url": callback, "roomId": ROOM},
+                    {"id": "wh_third_party", "url": other_url, "roomId": ROOM},
+                ],
+            }
+        return 200, {"ok": True}
+
+    monkeypatch.setattr(dyhub_bridge, "_request_json", fake)
+    ok, reason = dyhub_bridge.register_stream_callback(new_room, replace_stale=True)
+    assert ok is True and reason == "registered"
+    # 先 POST 注册新房间，再 DELETE 同 callback URL 下旧房间的 webhook，不碰第三方 URL。
+    assert [(m, p) for m, p, _ in calls] == [
+        ("GET", "/api/webhooks"),
+        ("POST", "/api/webhooks"),
+        ("DELETE", "/api/webhooks/wh_old_1"),
+    ]
+    assert calls[1][2] is not None and calls[1][2]["roomId"] == new_room
+
+
+def test_register_stream_callback_replace_stale_idempotent_and_failure_safe(
+    monkeypatch: Any,
+) -> None:
+    callback = "http://127.0.0.1:8766/api/dyhub/callback"
+    new_room = "899241918838"
+    monkeypatch.setenv("DYHUB_INTEGRATION_ENABLED", "true")
+    monkeypatch.setenv("DYHUB_CALLBACK_SECRET", SECRET)
+    monkeypatch.setenv("DYHUB_CALLBACK_URL", callback)
+    calls: list[tuple[str, str]] = []
+
+    def fake_already(
+        method: str, path: str, body: dict[str, object] | None = None,
+    ) -> tuple[int, dict[str, object]]:
+        calls.append((method, path))
+        if method == "GET":
+            return 200, {
+                "webhooks": [
+                    {"id": "wh_old", "url": callback, "roomId": ROOM},
+                    {"id": "wh_new", "url": callback, "roomId": new_room},
+                ],
+            }
+        return 200, {"ok": True}
+
+    monkeypatch.setattr(dyhub_bridge, "_request_json", fake_already)
+    ok, reason = dyhub_bridge.register_stream_callback(new_room, replace_stale=True)
+    assert ok is True and reason == "already registered"
+    assert calls == [("GET", "/api/webhooks"), ("DELETE", "/api/webhooks/wh_old")]
+
+    calls.clear()
+
+    def fake_post_rejected(
+        method: str, path: str, body: dict[str, object] | None = None,
+    ) -> tuple[int, dict[str, object]]:
+        calls.append((method, path))
+        if method == "GET":
+            return 200, {"webhooks": [{"id": "wh_old", "url": callback, "roomId": ROOM}]}
+        return 200, {"ok": False, "error": "upstream rejected"}
+
+    monkeypatch.setattr(dyhub_bridge, "_request_json", fake_post_rejected)
+    ok, reason = dyhub_bridge.register_stream_callback(new_room, replace_stale=True)
+    assert ok is False and reason == "upstream rejected"
+    # 新房间注册失败时绝不能删除旧 webhook。
+    assert calls == [("GET", "/api/webhooks"), ("POST", "/api/webhooks")]
+
+
+def test_request_json_omits_content_type_without_body(monkeypatch: Any) -> None:
+    seen_headers: list[dict[str, str]] = []
+
+    class _Resp:
+        status = 200
+
+        def read(self) -> bytes:
+            return b'{"ok":true}'
+
+        def __enter__(self) -> _Resp:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    def fake_urlopen(req: Any, timeout: float = 3) -> _Resp:
+        seen_headers.append({k.lower(): v for k, v in req.header_items()})
+        return _Resp()
+
+    monkeypatch.setattr(dyhub_bridge.urllib.request, "urlopen", fake_urlopen)
+    dyhub_bridge._request_json("DELETE", "/api/webhooks/wh_1")
+    dyhub_bridge._request_json("POST", "/api/webhooks", {"roomId": ROOM})
+    assert "content-type" not in seen_headers[0]
+    assert seen_headers[1].get("content-type") == "application/json"
+
+
+def test_dyhub_register_endpoint_switches_room_and_validates_input(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    calls: list[tuple[str, bool]] = []
+
+    def fake_register(room: str, *, replace_stale: bool = False) -> tuple[bool, str]:
+        calls.append((room, replace_stale))
+        return True, "registered"
+
+    monkeypatch.setattr(dyhub_bridge, "register_stream_callback", fake_register)
+    state = _state(tmp_path)
+    with S.open_b_client(state) as (_app, client):
+        ok_res = S.assert_ok(client.post(
+            "/api/dyhub/register", json={"room_id": "899241918838"},
+        ))["data"]
+        assert ok_res == {
+            "registered": True,
+            "reason": "registered",
+            "room_id": "899241918838",
+        }
+        assert calls == [("899241918838", True)]
+
+        for bad_room in ("", "abc", "123456789012345678901234567890123"):
+            bad = client.post("/api/dyhub/register", json={"room_id": bad_room})
+            assert bad.json()["code"] == 422
+
+
+def test_console_shell_forwards_dyhub_register_to_b_and_replaces_stale(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    """端到端：Console shell -> B-core /api/dyhub/register -> DyHub webhook 切换并清理旧房间。"""
+    from urllib.parse import parse_qsl, urlsplit
+
+    from fastapi.testclient import TestClient
+
+    from console import proxy
+    from console.shell import create_app as create_console_app
+
+    callback = "http://127.0.0.1:8766/api/dyhub/callback"
+    new_room = "899241918838"
+    monkeypatch.setenv("DYHUB_INTEGRATION_ENABLED", "true")
+    monkeypatch.setenv("DYHUB_CALLBACK_SECRET", SECRET)
+    monkeypatch.setenv("DYHUB_CALLBACK_URL", callback)
+
+    dyhub_calls: list[tuple[str, str, dict[str, object] | None]] = []
+
+    def fake_dyhub(
+        method: str, path: str, body: dict[str, object] | None = None,
+    ) -> tuple[int, dict[str, object]]:
+        dyhub_calls.append((method, path, body))
+        if method == "GET":
+            return 200, {"webhooks": [{"id": "wh_env_default", "url": callback, "roomId": ROOM}]}
+        return 200, {"ok": True}
+
+    monkeypatch.setattr(dyhub_bridge, "_request_json", fake_dyhub)
+    state = _state(tmp_path)
+    with S.open_b_client(state) as (_b_app, b_client):
+        def bridge(method: str, url: str, *, params: Any, data: Any, headers: Any,
+                   connect_s: float, read_s: float) -> proxy.RawResponse:
+            parts = urlsplit(url)
+            query = dict(parse_qsl(parts.query, keep_blank_values=True))
+            query.update(params or {})
+            resp = b_client.request(
+                method, parts.path, params=query or None, content=data,
+                headers={k: v for k, v in (headers or {}).items() if k.lower() != "host"},
+            )
+            return proxy.RawResponse(
+                resp.status_code, resp.content,
+                {"content-type": resp.headers.get("content-type", "application/json")},
+            )
+
+        shell = TestClient(create_console_app(
+            policy=state.policy,
+            transport=bridge,
+            bases={"A": "http://a.invalid", "B": "http://b.invalid"},
+        ))
+        data = S.assert_ok(shell.post(
+            "/api/dyhub/register", json={"room_id": new_room},
+        ))["data"]
+        assert data == {
+            "registered": True,
+            "reason": "registered",
+            "room_id": new_room,
+        }
+    assert [(m, p) for m, p, _ in dyhub_calls] == [
+        ("GET", "/api/webhooks"),
+        ("POST", "/api/webhooks"),
+        ("DELETE", "/api/webhooks/wh_env_default"),
+    ]
+    assert dyhub_calls[1][2] is not None and dyhub_calls[1][2]["roomId"] == new_room

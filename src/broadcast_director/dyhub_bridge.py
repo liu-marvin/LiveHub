@@ -8,11 +8,15 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from .realism import _infer_intent
+
+log = logging.getLogger(__name__)
 
 _ALLOWED_TYPES = frozenset({
     "chat", "gift", "member", "like", "follow", "room", "roomStatus", "unknown",
@@ -161,17 +165,54 @@ def _request_json(
     method: str, path: str, body: dict[str, object] | None = None,
 ) -> tuple[int, dict[str, object]]:
     data = None if body is None else json.dumps(body).encode("utf-8")
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
     req = urllib.request.Request(
-        api_base() + path, data=data, method=method,
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        api_base() + path, data=data, method=method, headers=headers,
     )
     with urllib.request.urlopen(req, timeout=3) as response:
         payload = json.loads(response.read() or b"{}")
     return response.status, payload if isinstance(payload, dict) else {}
 
 
-def register_stream_callback(room_id: str) -> tuple[bool, str]:
-    """在推流成功后幂等注册 Webhook；任何失败都不影响推流本身。"""
+def _delete_stale_webhooks(
+    targets: list[object], url: str, room: str,
+) -> None:
+    """清理同 callback URL 下旧房间的 webhook，避免旧房间事件继续触发调度。"""
+    for target in targets:
+        if not isinstance(target, dict):
+            continue
+        if target.get("url") != url or str(target.get("roomId", "")) == room:
+            continue
+        wid = target.get("id")
+        if not isinstance(wid, str) or not wid.strip():
+            continue
+        encoded_id = urllib.parse.quote(wid.strip(), safe="")
+        try:
+            _request_json("DELETE", f"/api/webhooks/{encoded_id}")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            log.warning(
+                "failed to delete stale dyhub webhook id=%s room=%s: HTTP %s",
+                wid, target.get("roomId"), exc.code,
+            )
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+            log.warning(
+                "failed to delete stale dyhub webhook id=%s room=%s: %s",
+                wid, target.get("roomId"), type(exc).__name__,
+            )
+
+
+def register_stream_callback(
+    room_id: str, *, replace_stale: bool = False,
+) -> tuple[bool, str]:
+    """幂等注册 DyHub Webhook；任何失败都不影响推流本身。
+
+    当 ``replace_stale=True``（如前端切换房间）时，先确保目标房间注册成功，
+    再清理同 callback URL 下其他旧 ``roomId`` 的 webhook。
+    """
     if not enabled():
         return False, "integration disabled"
     expected = secret()
@@ -184,19 +225,23 @@ def register_stream_callback(room_id: str) -> tuple[bool, str]:
     types = ["chat", "gift", "member", "like", "follow"]
     try:
         _status, listed = _request_json("GET", "/api/webhooks")
-        targets = listed.get("webhooks")
-        if isinstance(targets, list):
-            for target in targets:
-                if not isinstance(target, dict):
-                    continue
-                if target.get("url") == url and str(target.get("roomId", "")) == room:
-                    return True, "already registered"
-        _status, created = _request_json("POST", "/api/webhooks", {
-            "roomId": room, "url": url, "secret": expected, "types": types,
-        })
-        if created.get("ok") is True:
-            return True, "registered"
-        return False, str(created.get("error") or "registration rejected")
+        raw_targets = listed.get("webhooks")
+        targets = raw_targets if isinstance(raw_targets, list) else []
+        already_registered = any(
+            isinstance(target, dict)
+            and target.get("url") == url
+            and str(target.get("roomId", "")) == room
+            for target in targets
+        )
+        if not already_registered:
+            _status, created = _request_json("POST", "/api/webhooks", {
+                "roomId": room, "url": url, "secret": expected, "types": types,
+            })
+            if created.get("ok") is not True:
+                return False, str(created.get("error") or "registration rejected")
+        if replace_stale and targets:
+            _delete_stale_webhooks(targets, url, room)
+        return True, "already registered" if already_registered else "registered"
     except urllib.error.HTTPError as exc:
         return False, f"dyhub HTTP {exc.code}"
     except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:

@@ -92,6 +92,8 @@ def test_resolve_route_longest_prefix_key_cases() -> None:
         ("/api/emergency_stop", {}, "B"),
         ("/api/recover", {}, "B"),
         ("/api/event", {}, "B"),
+        ("/api/dyhub/register", {}, "B"),
+        ("/api/dyhub/callback", {}, "local"),
         ("/api/no-such-endpoint", {}, "local"),
     ]
     for path, query, target in cases:

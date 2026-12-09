@@ -169,6 +169,12 @@ interface DyhubRoomList {
   rooms?: DyhubRoomInfo[];
 }
 
+interface DyhubRegisterResult {
+  registered: boolean;
+  reason: string;
+  room_id: string;
+}
+
 async function dyhubRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path.replace(/^\/api\//, '/api/console/dyhub/'), {
     ...init,
@@ -524,17 +530,20 @@ export function ConsoleB({
     void refresh();
   }, [assetsVersion, refresh]);
 
-  const refreshDyhub = useCallback(async () => {
+  const refreshDyhub = useCallback(async (targetRoom?: string) => {
+    const rawRoom = (targetRoom ?? dyhubRoom).trim();
+    const token = roomToken(rawRoom) || rawRoom;
     try {
       const [hooks, rooms] = await Promise.all([
         dyhubRequest<DyhubWebhookList>('/api/webhooks'),
         dyhubRequest<DyhubRoomList>('/api/rooms'),
       ]);
       const registered = hooks.webhooks?.some(
-        (target) => target.url.includes('/api/dyhub/callback'),
+        (target) => target.url.includes('/api/dyhub/callback')
+          && (!token || String(target.roomId) === token),
       ) === true;
       setDyhubWebhook(registered ? '已注册' : '未注册');
-      const room = rooms.rooms?.find((item) => item.roomId === dyhubRoom.trim());
+      const room = rooms.rooms?.find((item) => item.roomId === token);
       setDyhubRoomState(room ? room.status : '未连接');
     } catch {
       setDyhubWebhook('dyhub 不可用');
@@ -597,8 +606,19 @@ export function ConsoleB({
         body: JSON.stringify({ roomId: token }),
       });
       appendLog({ type: 'dyhub.connect', message: JSON.stringify(result), at: Date.now() });
+      try {
+        const linked = await post<DyhubRegisterResult>('/api/dyhub/register', {
+          room_id: token,
+        });
+        appendLog({ type: 'dyhub.link', message: JSON.stringify(linked), at: Date.now() });
+        if (!linked.registered) {
+          setError(`DyHub 回调注册失败：${linked.reason || '未知原因'}`);
+        }
+      } catch (regErr) {
+        setError(regErr instanceof Error ? regErr.message : String(regErr));
+      }
       setLiveRoom(token);
-      await refreshDyhub();
+      await refreshDyhub(token);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught));
     } finally {
@@ -943,7 +963,7 @@ export function ConsoleB({
     try {
       const result = await post<StreamResult>('/api/stream/start', {
         request_id: `web-stream-start-${Date.now()}`,
-        room_id: dyhubRoom.trim() || undefined,
+        room_id: roomToken(dyhubRoom.trim()) || undefined,
       });
       appendLog({ type: 'stream.start', message: JSON.stringify(result), at: Date.now() });
       if (result.accepted) {
@@ -1331,7 +1351,7 @@ export function ConsoleB({
             </div>
             <p className="hint">
               B-core 启动时按 <code>DYHUB_ROOM_ID</code> 把 <code>/api/dyhub/callback</code> 幂等注册到 dyhub，
-              开始推流时会再次补注册；弹幕事件经 Webhook 回到播出调度，结果不回写 dyhub。
+              连接/切换房间与开始推流时会同步重注册到当前房间；弹幕事件经 Webhook 回到播出调度，结果不回写 dyhub。
             </p>
           </Card>
 

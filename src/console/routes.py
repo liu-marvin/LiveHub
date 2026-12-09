@@ -58,6 +58,7 @@ _RULES: tuple[_Rule, ...] = (
     _Rule("/api/stream/status", "B"),                      # 强制 B（生成/推流）
     _Rule("/api/stream/play", "B"),
     _Rule("/api/stream/stop", "B"),
+    _Rule("/api/dyhub/register", "B"),                      # DyHub 房间切换 webhook 重注册（写）
     _Rule("/api/mode", "B"),
     _Rule("/api/bundle/import", "B"),                       # 强制 B (18)
     _Rule("/api/bundle/rollback", "B"),                     # 强制 B (20)

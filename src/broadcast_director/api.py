@@ -219,6 +219,12 @@ class StreamForceNextRequest(BaseModel):
     request_id: str | None = None
 
 
+class DyhubRegisterRequest(BaseModel):
+    """前端连接/切换房间时触发 DyHub Webhook 幂等重注册。"""
+    model_config = ConfigDict(extra="forbid")
+    room_id: str
+
+
 class SceneSwitchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     scene: str
@@ -1804,6 +1810,25 @@ def create_app(state: BState | None = None) -> FastAPI:
                 "reason": "unsupported dyhub event type",
             }, uuid.uuid4().hex)
         return _handle_event(request, EventRequest(**fields))
+
+    @app.post("/api/dyhub/register")
+    async def dyhub_register(req: DyhubRegisterRequest) -> Any:
+        tid = uuid.uuid4().hex
+        try:
+            assert_client_safe(req.model_dump())
+        except ValueError as exc:
+            return envelope_err(422, str(exc), tid)
+        room_id = req.room_id.strip()
+        if not room_id or not room_id.isascii() or not room_id.isdigit() or len(room_id) > 32:
+            return envelope_err(422, "invalid dyhub room_id", tid)
+        linked, reason = await asyncio.to_thread(
+            dyhub_bridge.register_stream_callback, room_id, replace_stale=True,
+        )
+        return envelope_ok({
+            "registered": linked,
+            "reason": reason,
+            "room_id": room_id,
+        }, tid)
 
     @app.post("/api/bundle/import")
     def post_bundle_import(req: BundleImportRequest, request: Request) -> Any:
